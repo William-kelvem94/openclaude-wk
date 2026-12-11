@@ -1,11 +1,17 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type {
   BetaMessage,
   BetaMessageStreamParams,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
-import { mkdtempSync, rmSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import {
+  resetModelStringsForTestingOnly,
+  setAllowedSettingSources,
+  setFlagSettingsInline,
+  setFlagSettingsPath,
+} from '../../bootstrap/state.js'
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
@@ -14,37 +20,86 @@ import { resetGrowthBook } from '../analytics/growthbook.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
 import { QueryLifecycleOperationTracker } from '../../utils/queryLifecycle.js'
-import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import {
-  executeNonStreamingRequest,
-  type Options,
-  queryModelWithStreaming,
-} from './claude.js'
+  __getInterruptionTraceSnapshotForTests,
+  __resetInterruptionTraceForTests,
+  __waitForInterruptionTraceFlushForTests,
+  isInterruptionTraceEnabled,
+} from '../../utils/interruptionTrace.js'
+import { asSystemPrompt } from '../../utils/systemPromptType.js'
+import { getClaudeAIOAuthTokens } from '../../utils/auth.js'
+import { enableConfigs } from '../../utils/config.js'
+import { SETTING_SOURCES } from '../../utils/settings/constants.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import { type Options } from './claude.js'
 import { EMPTY_USAGE } from './emptyUsage.js'
+import {
+  providerModuleIsMocked,
+  REAL_PROVIDER_TEST_CHILD_ENV,
+  REAL_PROVIDER_TEST_TIMEOUT_MS,
+  runTestFileWithRealProviders,
+} from '../../test/providerModuleIsolation.js'
+
+// Bun keeps mock.module() registrations process-global across test files.
+// Bind request modules only when the canonical provider module is real. When a
+// prior file replaced it, run this file in a clean child process instead.
+const _realProvidersModule = await import(
+  `../../utils/model/providers.js?attributionReal=${Date.now()}-${Math.random()}`
+)
+const _loadedProvidersModule = await import('src/utils/model/providers.js')
+const runInProviderIsolatedChild =
+  process.env[REAL_PROVIDER_TEST_CHILD_ENV] !== '1' &&
+  providerModuleIsMocked(_loadedProvidersModule, _realProvidersModule)
+type ClaudeModule = typeof import('./claude.js')
+let executeNonStreamingRequest!: ClaudeModule['executeNonStreamingRequest']
+let queryHaiku!: ClaudeModule['queryHaiku']
+let queryModelWithStreaming!: ClaudeModule['queryModelWithStreaming']
+if (!runInProviderIsolatedChild) {
+  ;({ executeNonStreamingRequest, queryHaiku, queryModelWithStreaming } =
+    await import(
+      `./claude.js?attributionReal=${Date.now()}-${Math.random()}`
+    ))
+}
 
 const envKeys = [
   'AIMLAPI_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_FIRST_PARTY_PROXY_HOSTS',
   'ANTHROPIC_MODEL',
-  'CLAUDE_CODE_TEST_FIXTURES_ROOT',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK',
-  'CLAUDE_FEATURE_FLAGS_FILE',
-  'CLAUDE_STREAM_IDLE_TIMEOUT_MS',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'OPENCLAUDE_ALWAYS_ENABLE_EFFORT',
+  'ANTHROPIC_UNIX_SOCKET',
+  'OPENCLAUDE_ATTRIBUTION_HEADER',
+  'OPENCLAUDE_ENTRYPOINT',
+  'OPENCLAUDE_OAUTH_TOKEN',
+  'OPENCLAUDE_REMOTE',
+  'OPENCLAUDE_TEST_FIXTURES_ROOT',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_FOUNDRY',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_DISABLE_NONSTREAMING_FALLBACK',
+  'OPENCLAUDE_DISABLE_STREAM_WATCHDOG',
+  'OPENCLAUDE_FEATURE_FLAGS_FILE',
+  'OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS',
+  'CODEX_ACCOUNT_ID',
+  'CODEX_API_KEY',
   'GEMINI_API_KEY',
+  'GITHUB_TOKEN',
+  'LONGCAT_API_KEY',
+  'MINIMAX_API_KEY',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
   'OPENAI_MODEL',
+  'OPENCLAUDE_CONFIG_DIR',
+  'OPENCLAUDE_INTERRUPT_TRACE',
   'OPENCLAUDE_MAX_RETRIES',
   'VCR_RECORD',
 ] as const
@@ -52,7 +107,11 @@ const originalEnv = { ...process.env }
 const originalFetch = globalThis.fetch
 const hadSavedMacro = Object.hasOwn(globalThis, 'MACRO')
 const savedMacro = (globalThis as Record<string, unknown>).MACRO
+const originalNodeEnv = process.env.NODE_ENV
 let fixturesRoot: string | undefined
+const unexpectedInterruptionTraces: ReturnType<
+  typeof __getInterruptionTraceSnapshotForTests
+>[] = []
 
 type FetchOverride = NonNullable<Options['fetchOverride']>
 type LifecycleSnapshot = ReturnType<QueryLifecycleOperationTracker['snapshot']>
@@ -92,6 +151,7 @@ function makeBetaMessage(): BetaMessage {
     content: [],
     container: null,
     context_management: null,
+    diagnostics: null,
     stop_details: null,
     stop_reason: 'end_turn',
     stop_sequence: null,
@@ -138,6 +198,69 @@ function makeOpenAIStreamChunk(
     model: 'glm-5.2',
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   })}\n\n`
+}
+
+function makeOpenAIStreamingResponse(): Response {
+  const encoder = new TextEncoder()
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            makeOpenAIStreamChunk({ role: 'assistant', content: 'ok' }),
+          ),
+        )
+        controller.enqueue(encoder.encode(makeOpenAIStreamChunk({}, 'stop')))
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+        controller.close()
+      },
+    }),
+    { headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+function makeAnthropicStreamingResponse(): Response {
+  const events = [
+    {
+      event: 'message_start',
+      data: { type: 'message_start', message: makeBetaMessage() },
+    },
+    {
+      event: 'content_block_start',
+      data: {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+      },
+    },
+    {
+      event: 'content_block_delta',
+      data: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'ok' },
+      },
+    },
+    {
+      event: 'content_block_stop',
+      data: { type: 'content_block_stop', index: 0 },
+    },
+    {
+      event: 'message_delta',
+      data: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: 1 },
+      },
+    },
+    { event: 'message_stop', data: { type: 'message_stop' } },
+  ]
+  const body = events
+    .map(event => `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`)
+    .join('')
+  return new Response(body, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
 }
 
 function makeStallingOpenAIStreamResponse(
@@ -236,26 +359,6 @@ async function drainGenerator<T>(
   }
 }
 
-async function waitForPromise<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  timeoutMessage: string,
-): Promise<T> {
-  let timeoutId: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
-          reject(new Error(timeoutMessage))
-        }, timeoutMs)
-      }),
-    ])
-  } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId)
-  }
-}
-
 function makeParams(context: { model: string }): BetaMessageStreamParams {
   return {
     model: context.model,
@@ -279,6 +382,74 @@ function makeOptions(
   }
 }
 
+async function capturePrimaryRequest({
+  model = 'claude-lifecycle-test',
+  systemPrompt = asSystemPrompt(['stable system prompt']),
+}: {
+  model?: string
+  systemPrompt?: ReturnType<typeof asSystemPrompt>
+} = {}): Promise<{ system: unknown[]; headers: Headers }> {
+  const queryLifecycle = new QueryLifecycleOperationTracker()
+  let requestBody: Record<string, unknown> | undefined
+  let requestHeaders: Headers | undefined
+  const fetchOverride: FetchOverride = async (_input, init) => {
+    requestBody = parseRequestBody(init)
+    requestHeaders = new Headers(init?.headers)
+    return makeErrorResponse(400, 'captured request')
+  }
+
+  const generator = queryModelWithStreaming({
+    messages: [
+      {
+        type: 'user',
+        uuid: '00000000-0000-0000-0000-000000000009',
+        timestamp: '2026-08-21T00:00:00.000Z',
+        message: { role: 'user', content: 'hello' },
+      } as Message,
+    ],
+    systemPrompt,
+    thinkingConfig: { type: 'disabled' },
+    tools: [],
+    signal: new AbortController().signal,
+    options: {
+      ...makeOptions(queryLifecycle),
+      model,
+      fetchOverride,
+    },
+  })
+
+  await generator.next()
+  await generator.return(undefined)
+
+  if (!Array.isArray(requestBody?.system)) {
+    throw new Error('expected captured Anthropic system blocks')
+  }
+  if (!requestHeaders) {
+    throw new Error('expected captured Anthropic request headers')
+  }
+  return { system: requestBody.system, headers: requestHeaders }
+}
+
+async function capturePrimarySystemBlocks(options: {
+  model?: string
+  systemPrompt?: ReturnType<typeof asSystemPrompt>
+} = {}): Promise<unknown[]> {
+  return (await capturePrimaryRequest(options)).system
+}
+
+function systemBlockTexts(blocks: unknown[]): string[] {
+  return blocks.flatMap(block => {
+    if (
+      typeof block === 'object' &&
+      block !== null &&
+      typeof (block as { text?: unknown }).text === 'string'
+    ) {
+      return [(block as { text: string }).text]
+    }
+    return []
+  })
+}
+
 function setTestMacro(): void {
   ;(globalThis as Record<string, unknown>).MACRO = {
     VERSION: '0.0.0-test',
@@ -297,21 +468,53 @@ function setClientTestEnv(): void {
     delete process.env[key]
   }
   process.env.ANTHROPIC_API_KEY = 'sk-test-lifecycle'
-  process.env.CLAUDE_CODE_TEST_FIXTURES_ROOT = fixturesRoot
-  process.env.CLAUDE_FEATURE_FLAGS_FILE = join(
+  process.env.OPENCLAUDE_CONFIG_DIR = fixturesRoot
+  process.env.OPENCLAUDE_TEST_FIXTURES_ROOT = fixturesRoot
+  process.env.OPENCLAUDE_FEATURE_FLAGS_FILE = join(
     fixturesRoot,
     'feature-flags.json',
   )
   process.env.VCR_RECORD = '1'
+  getClaudeAIOAuthTokens.cache?.clear?.()
   resetGrowthBook()
+}
+
+function setIgnoredApiKeyHelper(): void {
+  delete process.env.ANTHROPIC_API_KEY
+  setFlagSettingsPath(undefined)
+  setFlagSettingsInline({ apiKeyHelper: 'ignored-test-helper' })
+  setAllowedSettingSources(['flagSettings'])
+  resetSettingsCache()
+  enableConfigs()
+  process.env.NODE_ENV = 'development'
 }
 
 beforeEach(async () => {
   await acquireSharedMutationLock('claude.lifecycle.test.ts')
+  resetModelStringsForTestingOnly()
+  setFlagSettingsPath(undefined)
+  setFlagSettingsInline(null)
+  setAllowedSettingSources([...SETTING_SOURCES])
+  resetSettingsCache()
+  getClaudeAIOAuthTokens.cache?.clear?.()
 })
 
-afterEach(() => {
+afterEach(async () => {
+  let flushTimeout: ReturnType<typeof setTimeout> | undefined
   try {
+    // Match graceful shutdown's budget so a stuck append cannot hold the lock.
+    await Promise.race([
+      __waitForInterruptionTraceFlushForTests(),
+      new Promise<void>(resolve => {
+        flushTimeout = setTimeout(resolve, 500)
+      }),
+    ])
+    // Only cases that enabled tracing may leave entries before cleanup.
+    if (!isInterruptionTraceEnabled()) {
+      const trace = __getInterruptionTraceSnapshotForTests()
+      if (trace.length > 0) unexpectedInterruptionTraces.push(trace)
+    }
+    __resetInterruptionTraceForTests()
     for (const key of envKeys) {
       if (originalEnv[key] === undefined) {
         delete process.env[key]
@@ -325,17 +528,440 @@ afterEach(() => {
       delete (globalThis as Record<string, unknown>).MACRO
     }
     globalThis.fetch = originalFetch
+    if (originalNodeEnv === undefined) {
+      delete process.env.NODE_ENV
+    } else {
+      process.env.NODE_ENV = originalNodeEnv
+    }
+    setFlagSettingsPath(undefined)
+    setFlagSettingsInline(null)
+    setAllowedSettingSources([...SETTING_SOURCES])
+    resetModelStringsForTestingOnly()
+    resetSettingsCache()
+    getClaudeAIOAuthTokens.cache?.clear?.()
     resetGrowthBook()
     if (fixturesRoot) {
       rmSync(fixturesRoot, { force: true, recursive: true })
       fixturesRoot = undefined
     }
   } finally {
+    if (flushTimeout !== undefined) clearTimeout(flushTimeout)
     releaseSharedMutationLock()
   }
 })
 
-describe('Claude API lifecycle tracking', () => {
+afterAll(() => {
+  expect(unexpectedInterruptionTraces).toEqual([])
+})
+
+if (runInProviderIsolatedChild) {
+  test('runs Claude lifecycle cases with the real provider module', async () => {
+    await runTestFileWithRealProviders(import.meta.path)
+  }, { timeout: REAL_PROVIDER_TEST_TIMEOUT_MS + 5_000 })
+}
+
+const describeLifecycle = runInProviderIsolatedChild
+  ? describe.skip
+  : describe
+
+describeLifecycle('Claude API lifecycle tracking', () => {
+  test.each([
+    { provider: 'firstParty', count: 20, withDocument: false, rejects: false },
+    { provider: 'firstParty', count: 21, withDocument: false, rejects: true },
+    { provider: 'firstParty', count: 20, withDocument: true, rejects: false },
+    { provider: 'bedrock', count: 20, withDocument: true, rejects: true },
+    { provider: 'vertex', count: 20, withDocument: true, rejects: true },
+  ])('validates retained media before dispatch: %j', async ({ provider, count, withDocument, rejects }) => {
+    setClientTestEnv()
+    if (provider === 'bedrock') process.env.OPENCLAUDE_USE_BEDROCK = '1'
+    if (provider === 'vertex') process.env.OPENCLAUDE_USE_VERTEX = '1'
+    // A recognizable 4K header that cannot be decoded exercises the awaited
+    // local failure path without requiring partner credentials or a live API.
+    const buffer = Buffer.alloc(24)
+    buffer.write('89504e470d0a1a0a', 'hex')
+    buffer.writeUInt32BE(3840, 16)
+    buffer.writeUInt32BE(2160, 20)
+    let requests = 0
+    const events: unknown[] = []
+    const generator = queryModelWithStreaming({
+      messages: [{
+        type: 'user',
+        uuid: '00000000-0000-0000-0000-000000000019',
+        timestamp: '2026-08-21T00:00:00.000Z',
+        message: {
+          role: 'user',
+          content: [...Array.from({ length: count }, () => ({
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: buffer.toString('base64') },
+          })), ...(withDocument ? [{
+            type: 'document',
+            source: { type: 'text', media_type: 'text/plain', data: 'Reference document' },
+          }] : [])],
+        },
+      } as Message],
+      systemPrompt: asSystemPrompt(['stable system prompt']),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(new QueryLifecycleOperationTracker()),
+        fetchOverride: async () => {
+          requests++
+          return makeErrorResponse(400, 'captured request')
+        },
+      },
+    })
+    for await (const event of generator) events.push(event)
+    expect(requests).toBe(rejects ? 0 : 1)
+    if (rejects) {
+      expect(JSON.stringify(events)).toContain('Resize the image before sending')
+      if (withDocument) expect(JSON.stringify(events)).toContain('20 images and documents combined')
+    }
+  })
+
+  for (const [label, envKey, envValue, ambientAuth] of [
+    ['remote', 'OPENCLAUDE_REMOTE', '1', 'api-key'],
+    [
+      'Claude Desktop',
+      'OPENCLAUDE_ENTRYPOINT',
+      'claude-desktop',
+      'api-key-helper',
+    ],
+    [
+      'Unix-socket OAuth proxy',
+      'ANTHROPIC_UNIX_SOCKET',
+      '/tmp/openclaude-auth-test.sock',
+      'auth-token',
+    ],
+  ] as const) {
+    test(`uses OAuth headers and attribution in managed ${label} sessions`, async () => {
+      setClientTestEnv()
+      process.env[envKey] = envValue
+      process.env.OPENCLAUDE_OAUTH_TOKEN = 'oauth-test-token'
+      process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+      process.env.OPENCLAUDE_MAX_RETRIES = '0'
+      if (ambientAuth === 'api-key-helper') setIgnoredApiKeyHelper()
+      if (ambientAuth === 'auth-token') {
+        process.env.ANTHROPIC_AUTH_TOKEN = 'ignored-test-auth-token'
+      }
+      getClaudeAIOAuthTokens.cache?.clear?.()
+
+      const request = await capturePrimaryRequest()
+      const texts = systemBlockTexts(request.system)
+
+      expect(
+        texts.some(text => text.startsWith('x-anthropic-billing-header')),
+      ).toBe(true)
+      expect(request.headers.get('authorization')).toBe(
+        'Bearer oauth-test-token',
+      )
+      expect(request.headers.has('x-api-key')).toBe(false)
+    })
+  }
+
+  test('Haiku side queries omit effort from native Anthropic requests when force enabled', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_ALWAYS_ENABLE_EFFORT = '1'
+    process.env.ANTHROPIC_SMALL_FAST_MODEL = 'claude-haiku-4-5-20251001'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    let requestBody: Record<string, unknown> | undefined
+    let requestHeaders: Headers | undefined
+    const fetchOverride: FetchOverride = async (_input, init) => {
+      requestBody = parseRequestBody(init)
+      requestHeaders = new Headers(init?.headers)
+      return makeAnthropicStreamingResponse()
+    }
+
+    await queryHaiku({
+      userPrompt: 'summarize this turn',
+      systemPrompt: asSystemPrompt([]),
+      signal: new AbortController().signal,
+      options: {
+        isNonInteractiveSession: false,
+        querySource: 'sdk',
+        agents: [],
+        hasAppendSystemPrompt: false,
+        mcpTools: [],
+        queryLifecycle,
+        fetchOverride,
+        effortValue: 'medium',
+      },
+    })
+
+    expect(requestBody?.model).toBe('claude-haiku-4-5-20251001')
+    expect(requestBody).not.toHaveProperty('output_config.effort')
+    expect(requestBody).not.toHaveProperty('reasoning_effort')
+    expect(requestBody).not.toHaveProperty('effort')
+    expect(requestHeaders?.get('anthropic-beta')).not.toContain('effort')
+  })
+
+  test('keeps Unix-socket API-key auth when the OAuth placeholder is absent', async () => {
+    setClientTestEnv()
+    writeFileSync(
+      join(fixturesRoot!, '.credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'stored-test-oauth-token',
+          refreshToken: null,
+          expiresAt: null,
+          scopes: ['user:inference'],
+          subscriptionType: null,
+          rateLimitTier: null,
+        },
+      }),
+    )
+    process.env.ANTHROPIC_UNIX_SOCKET = '/tmp/openclaude-auth-test.sock'
+    process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    getClaudeAIOAuthTokens.cache?.clear?.()
+
+    const request = await capturePrimaryRequest()
+    const texts = systemBlockTexts(request.system)
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+    expect(request.headers.get('x-api-key')).toBe('sk-test-lifecycle')
+    expect(request.headers.has('authorization')).toBe(false)
+  })
+
+  test('honors a trusted free-plan override in a managed OAuth context', async () => {
+    setClientTestEnv()
+    writeFileSync(
+      join(fixturesRoot!, 'settings.json'),
+      JSON.stringify({ subscriptionType: 'free' }),
+    )
+    resetSettingsCache()
+    process.env.OPENCLAUDE_REMOTE = '1'
+    process.env.OPENCLAUDE_OAUTH_TOKEN = 'oauth-test-token'
+    process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    getClaudeAIOAuthTokens.cache?.clear?.()
+
+    const request = await capturePrimaryRequest()
+    const texts = systemBlockTexts(request.system)
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+    expect(request.headers.get('x-api-key')).toBe('sk-test-lifecycle')
+    expect(request.headers.has('authorization')).toBe(false)
+  })
+
+  test('strips Anthropic billing attribution from a custom native endpoint', async () => {
+    setClientTestEnv()
+    process.env.ANTHROPIC_BASE_URL = 'https://custom-anthropic.example/v1'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(await capturePrimarySystemBlocks())
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+    expect(texts).toContain('stable system prompt')
+  })
+
+  test('keeps required billing attribution for official OAuth when globally disabled', async () => {
+    setClientTestEnv()
+    delete process.env.ANTHROPIC_API_KEY
+    process.env.OPENCLAUDE_OAUTH_TOKEN = 'oauth-test-token'
+    process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    getClaudeAIOAuthTokens.cache?.clear?.()
+
+    const texts = systemBlockTexts(await capturePrimarySystemBlocks())
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(true)
+    expect(texts).toContain('stable system prompt')
+  })
+
+  test('preserves the disable setting for an official API key', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(await capturePrimarySystemBlocks())
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+  })
+
+  test('does not trust an Anthropic lookalike host with leftover OAuth state', async () => {
+    setClientTestEnv()
+    delete process.env.ANTHROPIC_API_KEY
+    process.env.OPENCLAUDE_OAUTH_TOKEN = 'oauth-test-token'
+    process.env.ANTHROPIC_BASE_URL =
+      'https://api.anthropic.com.attacker.example/secret/path'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(await capturePrimarySystemBlocks())
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+  })
+
+  test('keeps OAuth attribution through an approved loopback first-party proxy', async () => {
+    setClientTestEnv()
+    delete process.env.ANTHROPIC_API_KEY
+    process.env.OPENCLAUDE_OAUTH_TOKEN = 'oauth-test-token'
+    process.env.OPENCLAUDE_ATTRIBUTION_HEADER = '0'
+    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:47821'
+    process.env.ANTHROPIC_FIRST_PARTY_PROXY_HOSTS = '127.0.0.1:47821'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    getClaudeAIOAuthTokens.cache?.clear?.()
+
+    const texts = systemBlockTexts(await capturePrimarySystemBlocks())
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(true)
+  })
+
+  test('uses the normalized MiniMax native route before building attribution', async () => {
+    setClientTestEnv()
+    process.env.MINIMAX_API_KEY = 'minimax-test-key'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(
+      await capturePrimarySystemBlocks({ model: 'MiniMax-M2.7' }),
+    )
+
+    expect(process.env.ANTHROPIC_BASE_URL).toBe(
+      'https://api.minimax.io/anthropic',
+    )
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+  })
+
+  test('strips attribution from GitHub native Anthropic transport', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
+    process.env.GITHUB_TOKEN = 'github-test-token'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(
+      await capturePrimarySystemBlocks({ model: 'claude-sonnet-4-6' }),
+    )
+
+    expect(
+      texts.some(text => text.startsWith('x-anthropic-billing-header')),
+    ).toBe(false)
+  })
+
+  test('keeps the generated block first and drops later stale copies', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const texts = systemBlockTexts(
+      await capturePrimarySystemBlocks({
+        systemPrompt: asSystemPrompt([
+          'stable system prompt',
+          'x-anthropic-billing-header: stale',
+          'second stable prompt',
+        ]),
+      }),
+    )
+
+    const attribution = texts.filter(text =>
+      text.startsWith('x-anthropic-billing-header'),
+    )
+    expect(attribution).toHaveLength(1)
+    expect(attribution[0]).not.toBe('x-anthropic-billing-header: stale')
+    expect(texts[1]).toStartWith('You are OpenClaude')
+    expect(texts[2]).toBe('stable system prompt\n\nsecond stable prompt')
+  })
+
+  test('uses the original codexplan selection for custom-gateway defaults', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://gateway.example/v1'
+    process.env.OPENAI_API_KEY = 'test-key'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    let requestBody: Record<string, unknown> | undefined
+
+    globalThis.fetch = (async (_input, init) => {
+      requestBody = parseRequestBody(init)
+      return makeOpenAIStreamingResponse()
+    }) as typeof fetch
+
+    const generator = queryModelWithStreaming({
+      messages: [
+        {
+          type: 'user',
+          uuid: '00000000-0000-0000-0000-000000000001',
+          timestamp: '2026-06-17T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        } as Message,
+      ],
+      systemPrompt: asSystemPrompt([]),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(queryLifecycle),
+        model: 'gpt-5.6-sol',
+        requestModel: 'codexplan',
+      },
+    })
+
+    for await (const _message of generator) {
+      // Drain the stream before asserting its request.
+    }
+
+    expect(requestBody?.model).toBe('gpt-5.6-sol')
+    expect(requestBody?.reasoning_effort).toBe('high')
+  })
+
+  test('checks provider-request ownership immediately before dispatch', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    const events: string[] = []
+    let permissionContextReads = 0
+    const fetchOverride: FetchOverride = async () => {
+      events.push('fetch')
+      return makeJsonResponse(makeBetaMessage())
+    }
+
+    const generator = queryModelWithStreaming({
+      messages: [
+        {
+          type: 'user',
+          uuid: '00000000-0000-0000-0000-000000000001',
+          timestamp: '2026-06-17T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        } as Message,
+      ],
+      systemPrompt: asSystemPrompt([]),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(queryLifecycle),
+        fetchOverride,
+        getToolPermissionContext: async () => {
+          permissionContextReads++
+          return getEmptyToolPermissionContext()
+        },
+        onProviderRequestStart: () => {
+          events.push('ownership-check')
+          return false
+        },
+      },
+    })
+
+    expect(await drainGenerator(generator)).toBeUndefined()
+    expect(events).toEqual(['ownership-check'])
+    expect(permissionContextReads).toBe(0)
+  })
+
   test('ends a failed streaming dispatch before retry backoff is reported', async () => {
     setClientTestEnv()
     process.env.OPENCLAUDE_MAX_RETRIES = '1'
@@ -385,6 +1011,8 @@ describe('Claude API lifecycle tracking', () => {
   test('preserves provider override and query source during 404 non-streaming fallback', async () => {
     setClientTestEnv()
     process.env.OPENCLAUDE_MAX_RETRIES = '0'
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
     const queryLifecycle = new QueryLifecycleOperationTracker()
     const providerBaseURL = 'https://provider.example/v1'
     const requests: {
@@ -436,6 +1064,13 @@ describe('Claude API lifecycle tracking', () => {
 
     for await (const message of generator) {
       messages.push(message)
+      if (
+        typeof message === 'object' &&
+        message !== null &&
+        (message as { type?: unknown }).type === 'assistant'
+      ) {
+        break
+      }
     }
 
     const streamingRequest = requests.find(request => request.stream === true)
@@ -457,12 +1092,92 @@ describe('Claude API lifecycle tracking', () => {
       querySource: 'sdk',
     })
     expect(queryLifecycle.snapshot().apiCalls).toEqual([])
+    const trace = __getInterruptionTraceSnapshotForTests()
+    const creationError = trace.find(
+      entry =>
+        entry.event === 'claude_stream.error' &&
+        entry.phase === 'stream_creation',
+    )
+    const fallbackStarted = trace.find(
+      entry => entry.event === 'claude_stream.fallback_started',
+    )
+    const fallbackSettled = trace.find(
+      entry => entry.event === 'claude_stream.fallback_settled',
+    )
+    expect(creationError).toBeDefined()
+    expect(fallbackStarted).toMatchObject({
+      trigger: '404_stream_creation',
+      causalEventId: creationError?.eventId,
+    })
+    expect(fallbackSettled).toMatchObject({
+      outcome: 'completed',
+      causalEventId: fallbackStarted?.eventId,
+    })
+  })
+
+  test('preserves the Codex SSE error from the default fallback', async () => {
+    setClientTestEnv()
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://chatgpt.com/backend-api/codex'
+    process.env.CODEX_API_KEY = 'codex-test-key'
+    process.env.CODEX_ACCOUNT_ID = 'codex-test-account'
+    process.env.OPENCLAUDE_MAX_RETRIES = '0'
+
+    const requests: string[] = []
+    const fallbackDiagnostic = 'Codex fallback provider diagnostic'
+
+    globalThis.fetch = (async input => {
+      requests.push(input instanceof Request ? input.url : String(input))
+      const frame = requests.length === 1
+        ? { type: 'error', message: 'Codex initial provider diagnostic' }
+        : {
+            type: 'error',
+            message: '',
+            response: { error: { message: '' } },
+            error: { message: fallbackDiagnostic },
+          }
+      return new Response(`data: ${JSON.stringify(frame)}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    }) as typeof fetch
+
+    const generator = queryModelWithStreaming({
+      messages: [
+        {
+          type: 'user',
+          uuid: '00000000-0000-0000-0000-000000000010',
+          timestamp: '2026-08-21T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        } as Message,
+      ],
+      systemPrompt: asSystemPrompt([]),
+      thinkingConfig: { type: 'disabled' },
+      tools: [],
+      signal: new AbortController().signal,
+      options: {
+        ...makeOptions(new QueryLifecycleOperationTracker()),
+        model: 'gpt-5.4',
+      },
+    })
+
+    const errorTexts: string[] = []
+    for await (const event of generator) {
+      if (event.type === 'assistant' && event.isApiErrorMessage) {
+        for (const block of event.message.content) {
+          if (block.type === 'text') errorTexts.push(block.text)
+        }
+      }
+    }
+
+    const endpoint = 'https://chatgpt.com/backend-api/codex/responses'
+    expect(requests).toEqual([endpoint, endpoint])
+    expect(errorTexts.join(' ')).toContain(fallbackDiagnostic)
   })
 
   test('parent abort during OpenAI-compatible stream does not start non-streaming fallback', async () => {
     setClientTestEnv()
     process.env.OPENCLAUDE_MAX_RETRIES = '0'
-    process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = '1000'
+    process.env.OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS = '1000'
     const queryLifecycle = new QueryLifecycleOperationTracker()
     const parent = new AbortController()
     let fallbackRequests = 0
@@ -553,9 +1268,12 @@ describe('Claude API lifecycle tracking', () => {
 
   test('stream idle timeout respects disabled non-streaming fallback guard', async () => {
     setClientTestEnv()
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
     process.env.OPENCLAUDE_MAX_RETRIES = '0'
-    process.env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(TEST_STREAM_IDLE_TIMEOUT_MS)
-    process.env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK = '1'
+    process.env.OPENCLAUDE_STREAM_IDLE_TIMEOUT_MS = String(TEST_STREAM_IDLE_TIMEOUT_MS)
+    process.env.OPENCLAUDE_DISABLE_NONSTREAMING_FALLBACK = '1'
+    process.env.OPENCLAUDE_DISABLE_STREAM_WATCHDOG = '1'
     const queryLifecycle = new QueryLifecycleOperationTracker()
     const parent = new AbortController()
     let fallbackRequests = 0
@@ -621,6 +1339,17 @@ describe('Claude API lifecycle tracking', () => {
           JSON.stringify((message as { message?: { content?: unknown } }).message?.content).includes('Stream idle timeout'),
       ),
     ).toBe(true)
+    const trace = __getInterruptionTraceSnapshotForTests()
+    const providerIdle = trace.find(
+      entry =>
+        entry.event === 'provider_stream.idle_timeout' &&
+        entry.transport === 'openai_chat_completions',
+    )
+    const claudeError = trace.find(
+      entry => entry.event === 'claude_stream.error',
+    )
+    expect(providerIdle).toBeDefined()
+    expect(claudeError?.causalEventId).toBe(providerIdle?.eventId)
   })
 
   test('tracks each non-streaming fallback request and clears it on success', async () => {
@@ -651,6 +1380,7 @@ describe('Claude API lifecycle tracking', () => {
       ),
     )
 
+    if (result === null) throw new Error('expected non-streaming response')
     expect(result.id).toBe('msg-lifecycle-test')
     expect(requestSnapshots).toHaveLength(1)
     expect(requestSnapshots[0]?.apiCalls).toHaveLength(1)
@@ -658,6 +1388,38 @@ describe('Claude API lifecycle tracking', () => {
       model: 'claude-lifecycle-test',
       querySource: 'sdk',
     })
+    expect(queryLifecycle.snapshot().apiCalls).toEqual([])
+  })
+
+  test('non-streaming fallback checks ownership before dispatch', async () => {
+    setClientTestEnv()
+    const queryLifecycle = new QueryLifecycleOperationTracker()
+    let fetchCalls = 0
+    const fetchOverride: FetchOverride = async () => {
+      fetchCalls++
+      return makeJsonResponse(makeBetaMessage())
+    }
+
+    const result = await drainGenerator(
+      executeNonStreamingRequest(
+        { model: 'claude-lifecycle-test', source: 'sdk', fetchOverride },
+        {
+          model: 'claude-lifecycle-test',
+          thinkingConfig: { type: 'disabled' },
+          signal: new AbortController().signal,
+          querySource: 'sdk',
+        },
+        makeParams,
+        () => {},
+        () => {},
+        null,
+        queryLifecycle,
+        () => false,
+      ),
+    )
+
+    expect(result).toBeNull()
+    expect(fetchCalls).toBe(0)
     expect(queryLifecycle.snapshot().apiCalls).toEqual([])
   })
 

@@ -18,6 +18,10 @@ import { canonicalStub, collectBundleStubs } from './stubMarkerGuard.js'
 const nodeRequire = createRequire(import.meta.url)
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'))
 const version = pkg.version
+// Baked into the update hints and the doctor checks, so it has to be the
+// name the tarball is actually published under — derive it instead of
+// repeating it.
+const packageName = pkg.name
 const reactPackageDir = dirname(nodeRequire.resolve('react/package.json'))
 const reactReconcilerPackageDir = dirname(
   nodeRequire.resolve('react-reconciler/package.json'),
@@ -127,6 +131,21 @@ const featureFlags: Record<string, boolean> = {
   VERIFICATION_AGENT: true,           // Built-in read-only agent for test/verification
   PROMPT_CACHE_BREAK_DETECTION: true, // Detect & log unexpected prompt cache invalidations
   HOOK_PROMPTS: true,                 // Allow tools to request interactive user prompts
+  CONVERSATION_ARC: true,             // Conversation arc tracking (goals/decisions/phases)
+  MULTI_TURN_CONTEXT: true,           // Multi-turn context tracking across tool cycles
+  UNATTENDED_RETRY: true,             // Usage-limit-aware persistent retry for unattended runs; opt-in via OPENCLAUDE_UNATTENDED_RETRY or OPENCLAUDE_RETRY_WATCHDOG at runtime
+  TREE_SITTER_BASH: true,             // AST-based bash command analysis (pure-TS parser, no native dep)
+  BASH_CLASSIFIER: true,              // Bash(prompt: ...) natural-language permission rules via side-model classifier; opt-out via OPENCLAUDE_DISABLE_BASH_CLASSIFIER
+  POWERSHELL_AUTO_MODE: true,         // Include PowerShell prompt rules in classifier input
+  HOOK_CHAINS: true,                  // Chained hook evaluation and action dispatch on PostToolUseFailure/TaskCompleted; opt-in via OPENCLAUDE_ENABLE_HOOK_CHAINS
+  MCP_RICH_OUTPUT: true,              // Rich MCP tool output rendering (unwrapped JSON, linkified URLs)
+  COMPACTION_REMINDERS: true,         // compaction_reminder attachment nudging post-compact continuation
+  NEW_INIT: true,                     // /init AGENTS.md onboarding; opt-in via USER_TYPE=ant or OPENCLAUDE_NEW_INIT
+  STREAMLINED_OUTPUT: true,           // Streamlined stream-json output transformer; opt-in via OPENCLAUDE_STREAMLINED_OUTPUT
+  AGENT_MEMORY_SNAPSHOT: false,       // Deferred: SnapshotUpdateDialog is a stub that never resolves, so --agent startup would hang waiting on it
+  LODESTONE: true,                    // claude-cli:// deep links: OS protocol registration + --handle-uri entry; opt-out via disableDeepLinkRegistration setting
+  AUTO_THEME: true,                   // Live light/dark switching via OSC 11 polling while theme is 'auto'
+  SKILL_IMPROVEMENT: true,            // Post-sampling hook that proposes skill file rewrites; opt-in via OPENCLAUDE_SKILL_IMPROVEMENT
 }
 
 // ── Pre-process: replace feature() calls with boolean literals ──────
@@ -201,10 +220,10 @@ result = await Bun.build({
     'MACRO.DISPLAY_VERSION': JSON.stringify(version),
     'MACRO.BUILD_TIME': JSON.stringify(new Date().toISOString()),
     'MACRO.ISSUES_EXPLAINER':
-      JSON.stringify('report the issue at https://github.com/Gitlawb/openclaude/issues'),
+      JSON.stringify('report the issue at https://github.com/Twigpine/openclaude/issues'),
     'MACRO.FEEDBACK_CHANNEL':
-      JSON.stringify('https://github.com/Gitlawb/openclaude/issues'),
-    'MACRO.PACKAGE_URL': JSON.stringify('@gitlawb/openclaude'),
+      JSON.stringify('https://github.com/Twigpine/openclaude/issues'),
+    'MACRO.PACKAGE_URL': JSON.stringify(packageName),
     'MACRO.NATIVE_PACKAGE_URL': 'undefined',
     'MACRO.VERSION_CHANGELOG': 'undefined',
   },
@@ -544,10 +563,10 @@ sdkResult = await Bun.build({
     'MACRO.DISPLAY_VERSION': JSON.stringify(version),
     'MACRO.BUILD_TIME': JSON.stringify(new Date().toISOString()),
     'MACRO.ISSUES_EXPLAINER':
-      JSON.stringify('report the issue at https://github.com/Gitlawb/openclaude/issues'),
+      JSON.stringify('report the issue at https://github.com/Twigpine/openclaude/issues'),
     'MACRO.FEEDBACK_CHANNEL':
-      JSON.stringify('https://github.com/Gitlawb/openclaude/issues'),
-    'MACRO.PACKAGE_URL': JSON.stringify('@gitlawb/openclaude'),
+      JSON.stringify('https://github.com/Twigpine/openclaude/issues'),
+    'MACRO.PACKAGE_URL': JSON.stringify(packageName),
     'MACRO.NATIVE_PACKAGE_URL': 'undefined',
     'MACRO.VERSION_CHANGELOG': 'undefined',
   },

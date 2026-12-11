@@ -33,6 +33,7 @@ import type { Tool, ToolPermissionContext, Tools } from '../Tool.js'
 import { AGENT_TOOL_NAME } from '../tools/AgentTool/constants.js'
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js'
 import { EXIT_PLAN_MODE_V2_TOOL_NAME } from '../tools/ExitPlanModeTool/constants.js'
+import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
 import { TASK_OUTPUT_TOOL_NAME } from '../tools/TaskOutputTool/constants.js'
 import type { Message } from '../types/message.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
@@ -45,6 +46,7 @@ import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'
 import { createUserMessage } from './messages.js'
+import { isAnthropicBillingAttributionBlock } from './anthropicAttribution.js'
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
@@ -94,11 +96,20 @@ const SWARM_FIELDS_BY_TOOL: Record<string, string[]> = {
  * Filter swarm-related fields from a tool's input schema.
  * Called at runtime when isAgentSwarmsEnabled() returns false.
  */
-function filterSwarmFieldsFromSchema(
+export function filterSwarmFieldsFromSchema(
   toolName: string,
   schema: Anthropic.Tool.InputSchema,
 ): Anthropic.Tool.InputSchema {
-  const fieldsToRemove = SWARM_FIELDS_BY_TOOL[toolName]
+  // Guard with Object.hasOwn: a bare `SWARM_FIELDS_BY_TOOL[toolName]` lookup
+  // resolves inherited Object.prototype members for names like `constructor` or
+  // `hasOwnProperty` to their functions. Those are truthy with `.length === 1`,
+  // so the guard below is bypassed and the `for...of` on line ~111 throws
+  // "is not iterable", breaking schema construction for the whole request.
+  // Mirrors the own-key guard already used for provider-supplied tool names in
+  // services/api/toolArgumentNormalization.ts.
+  const fieldsToRemove = Object.hasOwn(SWARM_FIELDS_BY_TOOL, toolName)
+    ? SWARM_FIELDS_BY_TOOL[toolName]
+    : undefined
   if (!fieldsToRemove || fieldsToRemove.length === 0) {
     return schema
   }
@@ -173,6 +184,7 @@ export async function toolToAPISchema(
     tools: Tools
     agents: AgentDefinition[]
     allowedAgentTypes?: string[]
+    replPrimitiveToolNames?: readonly string[]
     model?: string
     /** When true, mark this tool with defer_loading for tool search */
     deferLoading?: boolean
@@ -194,6 +206,14 @@ export async function toolToAPISchema(
   // call — name-only keying returned a stale schema (5.4% → 51% err rate, see
   // PR#25424). MCP tools also set inputJSONSchema but each has a stable schema,
   // so including it preserves their GB-flip cache stability.
+  const hasDynamicPrompt = tool.name === REPL_TOOL_NAME
+  const promptOptions = {
+    getToolPermissionContext: options.getToolPermissionContext,
+    tools: options.tools,
+    agents: options.agents,
+    allowedAgentTypes: options.allowedAgentTypes,
+    replPrimitiveToolNames: options.replPrimitiveToolNames,
+  }
   const cacheKey =
     'inputJSONSchema' in tool && tool.inputJSONSchema
       ? `${tool.name}:${jsonStringify(tool.inputJSONSchema)}`
@@ -218,12 +238,7 @@ export async function toolToAPISchema(
 
     base = {
       name: tool.name,
-      description: await tool.prompt({
-        getToolPermissionContext: options.getToolPermissionContext,
-        tools: options.tools,
-        agents: options.agents,
-        allowedAgentTypes: options.allowedAgentTypes,
-      }),
+      description: hasDynamicPrompt ? undefined : await tool.prompt(promptOptions),
       input_schema,
     }
 
@@ -250,7 +265,7 @@ export async function toolToAPISchema(
       getAPIProvider() === 'firstParty' &&
       isFirstPartyAnthropicBaseUrl() &&
       (getFeatureValue_CACHED_MAY_BE_STALE('tengu_fgts', false) ||
-        isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING))
+        isEnvTruthy(process.env.OPENCLAUDE_ENABLE_FINE_GRAINED_TOOL_STREAMING))
     ) {
       base.eager_input_streaming = true
     }
@@ -264,7 +279,8 @@ export async function toolToAPISchema(
   // BetaTool.cache_control's `| null` clashing with our narrower type.
   const schema: BetaToolWithExtras = {
     name: base.name,
-    description: base.description,
+    // REPL's description is the callable inventory for this request.
+    description: hasDynamicPrompt ? await tool.prompt(promptOptions) : base.description,
     input_schema: base.input_schema,
     ...(base.strict && { strict: true }),
     ...(base.eager_input_streaming && { eager_input_streaming: true }),
@@ -279,7 +295,7 @@ export async function toolToAPISchema(
     schema.cache_control = options.cacheControl
   }
 
-  // CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS is the kill switch for beta API
+  // OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS is the kill switch for beta API
   // shapes. Proxy gateways (ANTHROPIC_BASE_URL → LiteLLM → Bedrock) reject
   // fields like defer_loading with "Extra inputs are not permitted". The gates
   // above each field are scattered and not all provider-aware, so this strips
@@ -290,7 +306,7 @@ export async function toolToAPISchema(
   // (scope, ttl) are already gated upstream by shouldIncludeFirstPartyOnlyBetas
   // which independently respects this kill switch.
   // github.com/anthropics/claude-code/issues/20031
-  if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS)) {
     const allowed = new Set([
       'name',
       'description',
@@ -320,7 +336,7 @@ function logStripOnce(stripped: string[]): void {
   if (loggedStrip) return
   loggedStrip = true
   logForDebugging(
-    `[betas] Stripped from tool schemas: [${stripped.join(', ')}] (CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1)`,
+    `[betas] Stripped from tool schemas: [${stripped.join(', ')}] (OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS=1)`,
   )
 }
 
@@ -328,8 +344,16 @@ function logStripOnce(stripped: string[]): void {
  * Log stats about first block for analyzing prefix matching config
  * (see https://console.statsig.com/4aF3Ewatb6xPVpCwxb5nA3/dynamic_configs/claude_cli_system_prompt_prefixes)
  */
+export function getSystemPromptTelemetryBlock(
+  systemPrompt: SystemPrompt,
+): SystemPromptBlock | undefined {
+  return splitSysPromptPrefix(systemPrompt).find(
+    block => !isAnthropicBillingAttributionBlock(block.text),
+  )
+}
+
 export function logAPIPrefix(systemPrompt: SystemPrompt): void {
-  const [firstSyspromptBlock] = splitSysPromptPrefix(systemPrompt)
+  const firstSyspromptBlock = getSystemPromptTelemetryBlock(systemPrompt)
   const firstSystemPrompt = firstSyspromptBlock?.text
   logEvent('tengu_sysprompt_block', {
     snippet: firstSystemPrompt?.slice(
@@ -386,7 +410,7 @@ export function splitSysPromptPrefix(
     for (const prompt of systemPrompt) {
       if (!prompt) continue
       if (prompt === SYSTEM_PROMPT_DYNAMIC_BOUNDARY) continue // Skip boundary
-      if (prompt.startsWith('x-anthropic-billing-header')) {
+      if (isAnthropicBillingAttributionBlock(prompt)) {
         attributionHeader = prompt
       } else if (CLI_SYSPROMPT_PREFIXES.has(prompt)) {
         systemPromptPrefix = prompt
@@ -423,7 +447,7 @@ export function splitSysPromptPrefix(
         const block = systemPrompt[i]
         if (!block || block === SYSTEM_PROMPT_DYNAMIC_BOUNDARY) continue
 
-        if (block.startsWith('x-anthropic-billing-header')) {
+        if (isAnthropicBillingAttributionBlock(block)) {
           attributionHeader = block
         } else if (CLI_SYSPROMPT_PREFIXES.has(block)) {
           systemPromptPrefix = block
@@ -465,7 +489,7 @@ export function splitSysPromptPrefix(
   for (const block of systemPrompt) {
     if (!block) continue
 
-    if (block.startsWith('x-anthropic-billing-header')) {
+    if (isAnthropicBillingAttributionBlock(block)) {
       attributionHeader = block
     } else if (CLI_SYSPROMPT_PREFIXES.has(block)) {
       systemPromptPrefix = block
@@ -657,7 +681,7 @@ export function normalizeToolInput<T extends Tool>(
         logEvent('tengu_bash_tool_simple_echo', {})
       }
 
-      // Check for run_in_background (may not exist in schema if CLAUDE_CODE_DISABLE_BACKGROUND_TASKS is set)
+      // Check for run_in_background (may not exist in schema if OPENCLAUDE_DISABLE_BACKGROUND_TASKS is set)
       const run_in_background =
         'run_in_background' in parsed ? parsed.run_in_background : undefined
 

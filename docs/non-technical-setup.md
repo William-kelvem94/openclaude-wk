@@ -22,7 +22,7 @@ For most first-time users, OpenAI is the easiest option.
 
 You need:
 
-1. Node.js 22 LTS or newer installed
+1. Node.js 24.22.1 or newer (Node 26 recommended/default) installed
 2. A terminal window
 3. An API key from your provider, unless you are using a local model like Ollama
 
@@ -153,10 +153,10 @@ If you want source builds, advanced provider profiles, diagnostics, or Bun-based
 
 ## Getting Help
 
-- **GitHub Discussions**: https://github.com/Gitlawb/openclaude/discussions
+- **GitHub Discussions**: https://github.com/Twigpine/openclaude/discussions
   Use this for Q&A, setup help, and community conversation.
 
-- **GitHub Issues**: https://github.com/Gitlawb/openclaude/issues
+- **GitHub Issues**: https://github.com/Twigpine/openclaude/issues
   Use this for confirmed bugs and feature requests.
 
 ### Quick diagnostic check

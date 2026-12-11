@@ -1,8 +1,20 @@
-import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../../test/sharedMutationLock.js'
+
+const providerSpecifier = '../model/providers.js'
+const realProvidersForCleanup = {
+  ...await import(
+    `${providerSpecifier}?real=${Date.now()}-${Math.random()}`
+  ),
+}
+
+afterAll(() => {
+  mock.restore()
+  mock.module(providerSpecifier, () => realProvidersForCleanup)
+})
 
 beforeEach(async () => {
   await acquireSharedMutationLock('utils/swarm/teammateModel.test.ts')
@@ -47,4 +59,11 @@ test('getHardcodedTeammateModelFallback is provider-aware (Bedrock gets the Opus
   expect(getHardcodedTeammateModelFallback()).toBe(
     'us.anthropic.claude-opus-4-8-v1',
   )
+})
+
+test('getHardcodedTeammateModelFallback returns the Codex default (GPT-5.6 Sol) for codex', async () => {
+  const { getHardcodedTeammateModelFallback } =
+    await importFreshTeammateModelModule('codex')
+
+  expect(getHardcodedTeammateModelFallback()).toBe('gpt-5.6-sol')
 })

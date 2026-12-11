@@ -2,20 +2,20 @@ import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import * as actualExecaModule from 'execa'
+import * as actualExecFileModule from './execFileNoThrow.js'
+import * as actualImageResizerModule from './imageResizer.js'
 
 type ImagePasteModule = typeof import('./imagePaste.js')
-type ExecFileModule = typeof import('./execFileNoThrow.js')
-type ExecaModule = typeof import('execa')
-type ImageResizerModule = typeof import('./imageResizer.js')
 type ExecaCall = [string, ...unknown[]]
 
+const originalExecFileExports = { ...actualExecFileModule }
+const originalExecaExports = { ...actualExecaModule }
+const originalImageResizerExports = { ...actualImageResizerModule }
 const originalPlatform = process.platform
 const originalTemp = process.env.TEMP
-const originalClaudeCodeTmpdir = process.env.CLAUDE_CODE_TMPDIR
+const originalClaudeCodeTmpdir = process.env.OPENCLAUDE_TMPDIR
 
-let actualExecFileModule: ExecFileModule | undefined
-let actualExecaModule: ExecaModule | undefined
-let actualImageResizerModule: ImageResizerModule | undefined
 let tempDirs: string[] = []
 
 function setPlatform(platform: NodeJS.Platform): void {
@@ -24,19 +24,10 @@ function setPlatform(platform: NodeJS.Platform): void {
   })
 }
 
-async function restoreMocks(): Promise<void> {
-  actualExecFileModule ??= await import(
-    `./execFileNoThrow.js?actual=${Date.now()}-${Math.random()}`
-  )
-  actualExecaModule ??= await import(
-    `execa?actual=${Date.now()}-${Math.random()}`
-  )
-  actualImageResizerModule ??= await import(
-    `./imageResizer.js?actual=${Date.now()}-${Math.random()}`
-  )
-  mock.module('./execFileNoThrow.js', () => actualExecFileModule!)
-  mock.module('execa', () => actualExecaModule!)
-  mock.module('./imageResizer.js', () => actualImageResizerModule!)
+function restoreMocks(): void {
+  mock.module('./execFileNoThrow.js', () => originalExecFileExports)
+  mock.module('execa', () => originalExecaExports)
+  mock.module('./imageResizer.js', () => originalImageResizerExports)
 }
 
 async function importImagePaste(): Promise<ImagePasteModule> {
@@ -51,9 +42,9 @@ afterEach(async () => {
     process.env.TEMP = originalTemp
   }
   if (originalClaudeCodeTmpdir === undefined) {
-    delete process.env.CLAUDE_CODE_TMPDIR
+    delete process.env.OPENCLAUDE_TMPDIR
   } else {
-    process.env.CLAUDE_CODE_TMPDIR = originalClaudeCodeTmpdir
+    process.env.OPENCLAUDE_TMPDIR = originalClaudeCodeTmpdir
   }
   for (const tempDir of tempDirs) {
     rmSync(tempDir, { recursive: true, force: true })
@@ -72,6 +63,7 @@ describe('Windows clipboard image handling', () => {
       stderr: '',
     }))
     mock.module('./execFileNoThrow.js', () => ({
+      ...actualExecFileModule,
       execFileNoThrowWithCwd,
     }))
 
@@ -92,21 +84,24 @@ describe('Windows clipboard image handling', () => {
     expect(await imagePaste.hasImageInClipboard()).toBe(false)
   })
 
-  test('getImageFromClipboard returns null before saving when Windows reports no image', async () => {
+  test('getImageFromClipboard tries GetImage when Windows reports no image', async () => {
     setPlatform('win32')
     const execa = mock(async () => ({
       exitCode: 0,
       stdout: 'False\r\n',
       stderr: '',
     }))
-    mock.module('execa', () => ({ execa }))
+    mock.module('execa', () => ({ ...actualExecaModule, execa }))
 
     const { getImageFromClipboard } = await importImagePaste()
 
     expect(await getImageFromClipboard()).toBeNull()
-    expect(execa).toHaveBeenCalledTimes(1)
+    expect(execa).toHaveBeenCalledTimes(3)
     const checkCall = execa.mock.calls[0] as unknown as ExecaCall | undefined
+    expect(checkCall?.[0]).toContain('powershell -NoProfile -Command')
     expect(checkCall?.[0]).toContain('Clipboard]::ContainsImage()')
+    const deleteCall = execa.mock.calls[2] as unknown as ExecaCall | undefined
+    expect(deleteCall?.[0]).toContain('del /f')
   })
 
   test('getImageFromClipboard keeps Windows backslashes and escapes apostrophes in the save path', async () => {
@@ -127,7 +122,7 @@ describe('Windows clipboard image handling', () => {
       stdout: '',
       stderr: '',
     })
-    mock.module('execa', () => ({ execa }))
+    mock.module('execa', () => ({ ...actualExecaModule, execa }))
 
     const { getImageFromClipboard } = await importImagePaste()
 
@@ -136,16 +131,18 @@ describe('Windows clipboard image handling', () => {
     const saveCommand = String(saveCall?.[0] ?? '')
     expect(saveCommand).toContain("C:\\Temp\\O''Brien")
     expect(saveCommand).not.toContain('C:\\\\Temp')
+    expect(saveCommand).toContain('powershell -NoProfile -Command')
     expect(saveCommand).toContain(
       '[System.Windows.Forms.Clipboard]::GetImage()',
     )
+    expect(saveCommand).toContain('if (-not $img) { exit 1 }')
   })
 
-  test('getImageFromClipboard returns image data when Windows check and save succeed', async () => {
+  test('getImageFromClipboard saves a raw Windows bitmap when ContainsImage reports False', async () => {
     setPlatform('win32')
     const tempDir = mkdtempSync(join(tmpdir(), 'openclaude-image-paste-'))
     tempDirs.push(tempDir)
-    process.env.CLAUDE_CODE_TMPDIR = tempDir
+    process.env.OPENCLAUDE_TMPDIR = tempDir
     const screenshotPath = join(tempDir, 'claude_cli_latest_screenshot.png')
     const imageBuffer = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -157,14 +154,11 @@ describe('Windows clipboard image handling', () => {
       }
       return {
         exitCode: 0,
-        stdout: 'True\r\n',
+        stdout: 'False\r\n',
         stderr: '',
       }
     })
 
-    actualImageResizerModule ??= await import(
-      `./imageResizer.js?actual=${Date.now()}-${Math.random()}`
-    )
     const maybeResizeAndDownsampleImageBuffer = mock(async () => ({
       buffer: imageBuffer,
       mediaType: 'png',
@@ -175,9 +169,9 @@ describe('Windows clipboard image handling', () => {
         displayHeight: 1,
       },
     }))
-    mock.module('execa', () => ({ execa }))
+    mock.module('execa', () => ({ ...actualExecaModule, execa }))
     mock.module('./imageResizer.js', () => ({
-      ...actualImageResizerModule!,
+      ...actualImageResizerModule,
       maybeResizeAndDownsampleImageBuffer,
     }))
 
@@ -199,8 +193,54 @@ describe('Windows clipboard image handling', () => {
     )
     expect(image?.base64.length).toBeGreaterThan(0)
     expect(execa).toHaveBeenCalledTimes(3)
+    const checkCall = execa.mock.calls[0] as unknown as ExecaCall | undefined
+    expect(String(checkCall?.[0] ?? '')).toContain(
+      'Clipboard]::ContainsImage()',
+    )
     const saveCall = execa.mock.calls[1] as unknown as ExecaCall | undefined
     expect(String(saveCall?.[0] ?? '')).toContain(screenshotPath)
+    const deleteCall = execa.mock.calls[2] as unknown as ExecaCall | undefined
+    expect(deleteCall?.[0]).toContain('del /f')
+  })
+
+  test('getImageFromClipboard does not hide ImageResizeError as a missing clipboard image', async () => {
+    setPlatform('win32')
+    const tempDir = mkdtempSync(join(tmpdir(), 'openclaude-image-paste-'))
+    tempDirs.push(tempDir)
+    process.env.OPENCLAUDE_TMPDIR = tempDir
+    const screenshotPath = join(tempDir, 'claude_cli_latest_screenshot.png')
+    const imageBuffer = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    const execa = mock(async (command: string) => {
+      if (command.includes('Clipboard]::GetImage()')) {
+        writeFileSync(screenshotPath, imageBuffer)
+      }
+      return {
+        exitCode: 0,
+        stdout: 'False\r\n',
+        stderr: '',
+      }
+    })
+
+    const ImageResizeError = actualImageResizerModule.ImageResizeError
+    const maybeResizeAndDownsampleImageBuffer = mock(async () => {
+      throw new ImageResizeError(
+        'Unable to resize image — dimensions exceed the 8000x8000px API limit and image processing failed. Please resize the image to reduce its pixel dimensions.',
+      )
+    })
+    mock.module('execa', () => ({ ...actualExecaModule, execa }))
+    mock.module('./imageResizer.js', () => ({
+      ...actualImageResizerModule,
+      maybeResizeAndDownsampleImageBuffer,
+    }))
+
+    const { getImageFromClipboard } = await importImagePaste()
+    await expect(getImageFromClipboard()).rejects.toBeInstanceOf(
+      ImageResizeError,
+    )
+    expect(execa).toHaveBeenCalledTimes(3)
     const deleteCall = execa.mock.calls[2] as unknown as ExecaCall | undefined
     expect(deleteCall?.[0]).toContain('del /f')
   })

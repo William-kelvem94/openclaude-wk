@@ -8,12 +8,16 @@ import {
   IMAGE_TARGET_RAW_SIZE,
 } from '../constants/apiLimits.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
-import { getImageProcessor } from '../tools/FileReadTool/imageProcessor.js'
+import {
+  convertBmpToPng,
+  ImageProcessorUnavailableError,
+} from '../tools/FileReadTool/imageProcessor.js'
 import { logForDebugging } from './debug.js'
 import { execFileNoThrowWithCwd } from './execFileNoThrow.js'
 import { getFsImplementation } from './fsOperations.js'
 import {
   detectImageFormatFromBase64,
+  ImageResizeError,
   type ImageDimensions,
   maybeResizeAndDownsampleImageBuffer,
 } from './imageResizer.js'
@@ -69,9 +73,9 @@ function getClipboardCommands() {
   const platform = process.platform as SupportedPlatform
 
   // Platform-specific temporary file paths
-  // Use CLAUDE_CODE_TMPDIR if set, otherwise fall back to platform defaults
+  // Use OPENCLAUDE_TMPDIR if set, otherwise fall back to platform defaults
   const baseTmpDir =
-    process.env.CLAUDE_CODE_TMPDIR ||
+    process.env.OPENCLAUDE_TMPDIR ||
     (platform === 'win32' ? process.env.TEMP || 'C:\\Temp' : '/tmp')
   const screenshotFilename = 'claude_cli_latest_screenshot.png'
   const tempPaths: Record<SupportedPlatform, string> = {
@@ -107,7 +111,7 @@ function getClipboardCommands() {
     },
     win32: {
       checkImage: `powershell -NoProfile -Command "${WIN32_CLIPBOARD_HAS_IMAGE_CMD}"`,
-      saveImage: `powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) { $img.Save('${escapePowerShellSingleQuotedString(screenshotPath)}', [System.Drawing.Imaging.ImageFormat]::Png) }"`,
+      saveImage: `powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if (-not $img) { exit 1 }; $img.Save('${escapePowerShellSingleQuotedString(screenshotPath)}', [System.Drawing.Imaging.ImageFormat]::Png)"`,
       getPath: 'powershell -NoProfile -Command "Get-Clipboard"',
       deleteFile: `del /f "${screenshotPath}"`,
     },
@@ -123,6 +127,87 @@ export type ImageWithDimensions = {
   base64: string
   mediaType: string
   dimensions?: ImageDimensions
+}
+
+export const CLIPBOARD_IMAGE_PASTE_FAILURE_KEY = 'image-paste-failed'
+export const CLIPBOARD_IMAGE_PASTE_GENERIC_ERROR =
+  'Unable to paste image from clipboard.'
+
+/**
+ * User-facing text for a clipboard image paste that found bytes but could
+ * not attach them. Resize/API-limit failures keep their message so Alt+V
+ * does not collapse to "No image found". Missing-processor failures retain
+ * their installation guidance.
+ */
+export function formatClipboardImagePasteError(error: unknown): string {
+  return error instanceof ImageResizeError || error instanceof ImageProcessorUnavailableError
+    ? error.message
+    : CLIPBOARD_IMAGE_PASTE_GENERIC_ERROR
+}
+
+/**
+ * Callers without a notification UI (CustomSelect image paste) must still
+ * consume the rejection so it is not an unhandled promise.
+ */
+export function logClipboardImagePasteRejection(error: unknown): void {
+  logError(error as Error)
+}
+
+/**
+ * Native NSPasteboard path and the osascript/PowerShell path share this:
+ * ImageResizeError and ImageProcessorUnavailableError describe attachment
+ * failures, not an empty clipboard or an unavailable native reader.
+ */
+export function rethrowIfClipboardResizeError(error: unknown): void {
+  if (error instanceof ImageResizeError || error instanceof ImageProcessorUnavailableError) {
+    throw error
+  }
+}
+
+export type NativeClipboardPng = {
+  png: Buffer
+  originalWidth: number
+  originalHeight: number
+  width: number
+  height: number
+}
+
+/**
+ * Apply the same 5MB size cap the osascript path uses after the native
+ * reader has already capped pixel dimensions. ImageResizeError propagates
+ * to the caller instead of being treated as a missing native module.
+ */
+export async function clipboardImageFromNativePng(
+  native: NativeClipboardPng,
+): Promise<ImageWithDimensions> {
+  const buffer: Buffer = native.png
+  if (buffer.length > IMAGE_TARGET_RAW_SIZE) {
+    const resized = await maybeResizeAndDownsampleImageBuffer(
+      buffer,
+      buffer.length,
+      'png',
+    )
+    return {
+      base64: resized.buffer.toString('base64'),
+      mediaType: `image/${resized.mediaType}`,
+      dimensions: {
+        originalWidth: native.originalWidth,
+        originalHeight: native.originalHeight,
+        displayWidth: resized.dimensions?.displayWidth ?? native.width,
+        displayHeight: resized.dimensions?.displayHeight ?? native.height,
+      },
+    }
+  }
+  return {
+    base64: buffer.toString('base64'),
+    mediaType: 'image/png',
+    dimensions: {
+      originalWidth: native.originalWidth,
+      originalHeight: native.originalHeight,
+      displayWidth: native.width,
+      displayHeight: native.height,
+    },
+  }
 }
 
 /**
@@ -190,62 +275,28 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
       if (!native) {
         return null
       }
-      // The native path caps dimensions but not file size. A complex
-      // 2000×2000 PNG can still exceed the 3.75MB raw / 5MB base64 API
-      // limit — for that edge case, run through the same size-cap that
-      // the osascript path uses (degrades to JPEG if needed). Cheap if
-      // already under: just a sharp metadata read.
-      const buffer: Buffer = native.png
-      if (buffer.length > IMAGE_TARGET_RAW_SIZE) {
-        const resized = await maybeResizeAndDownsampleImageBuffer(
-          buffer,
-          buffer.length,
-          'png',
-        )
-        return {
-          base64: resized.buffer.toString('base64'),
-          mediaType: `image/${resized.mediaType}`,
-          // resized.dimensions sees the already-downsampled buffer; native knows the true originals.
-          dimensions: {
-            originalWidth: native.originalWidth,
-            originalHeight: native.originalHeight,
-            displayWidth: resized.dimensions?.displayWidth ?? native.width,
-            displayHeight: resized.dimensions?.displayHeight ?? native.height,
-          },
-        }
-      }
-      return {
-        base64: buffer.toString('base64'),
-        mediaType: 'image/png',
-        dimensions: {
-          originalWidth: native.originalWidth,
-          originalHeight: native.originalHeight,
-          displayWidth: native.width,
-          displayHeight: native.height,
-        },
-      }
+      return await clipboardImageFromNativePng(native)
     } catch (e) {
+      rethrowIfClipboardResizeError(e)
       logError(e as Error)
       // Fall through to osascript fallback.
     }
   }
 
   const { commands, screenshotPath } = getClipboardCommands()
+  let screenshotSaved = false
+  let imageRead = false
   try {
     // Check if clipboard has image.
     const checkResult = await execa(commands.checkImage, {
       shell: true,
       reject: false,
     })
-    if (checkResult.exitCode !== 0) {
+    if (process.platform !== 'win32' && checkResult.exitCode !== 0) {
       return null
     }
-    if (
-      process.platform === 'win32' &&
-      checkResult.stdout.trim() !== 'True'
-    ) {
-      return null
-    }
+    // GetImage() and the saved PNG are authoritative. In particular, do not
+    // reject a raw Windows bitmap solely because the probe fails or says False.
 
     // Save the image
     const saveResult = await execa(commands.saveImage, {
@@ -255,9 +306,11 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     if (saveResult.exitCode !== 0) {
       return null
     }
+    screenshotSaved = true
 
     // Read the image and convert to base64
     let imageBuffer = getFsImplementation().readFileBytesSync(screenshotPath)
+    imageRead = true
 
     // BMP is not supported by the API — convert to PNG via Sharp.
     // This handles WSL2 where Windows copies images as BMP by default.
@@ -266,8 +319,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
       imageBuffer[0] === 0x42 &&
       imageBuffer[1] === 0x4d
     ) {
-      const sharp = await getImageProcessor()
-      imageBuffer = await sharp(imageBuffer).png().toBuffer()
+      imageBuffer = await convertBmpToPng(imageBuffer)
     }
 
     // Resize if needed to stay under 5MB API limit
@@ -281,16 +333,22 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     // Detect format from magic bytes
     const mediaType = detectImageFormatFromBase64(base64Image)
 
-    // Cleanup (fire-and-forget, don't await)
-    void execa(commands.deleteFile, { shell: true, reject: false })
-
     return {
       base64: base64Image,
       mediaType,
       dimensions: resized.dimensions,
     }
-  } catch {
+  } catch (e) {
+    rethrowIfClipboardResizeError(e)
+    // Bytes were found: a conversion failure is not an empty clipboard.
+    // The notification formatter redacts unknown processing errors.
+    if (imageRead) throw e
     return null
+  } finally {
+    if (screenshotSaved) {
+      // Cleanup every post-save exit, including resize/admission rejection.
+      void execa(commands.deleteFile, { shell: true, reject: false })
+    }
   }
 }
 
@@ -444,8 +502,7 @@ export async function tryReadImageFromPath(
     imageBuffer[0] === 0x42 &&
     imageBuffer[1] === 0x4d
   ) {
-    const sharp = await getImageProcessor()
-    imageBuffer = await sharp(imageBuffer).png().toBuffer()
+    imageBuffer = await convertBmpToPng(imageBuffer)
   }
 
   // Resize if needed to stay under 5MB API limit

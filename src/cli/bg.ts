@@ -4,7 +4,15 @@ import { closeSync, openSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { basename } from 'node:path'
 import treeKill from 'tree-kill'
-import { argsBeforeDelimiter } from '../utils/cliArgs.js'
+import {
+  argsBeforeDelimiter,
+  parseModelFlagValue,
+} from '../utils/cliArgs.js'
+import {
+  argsBeforeModelOwningSubcommand,
+  hasPrintFlag,
+  parseRootOptionValue,
+} from '../utils/printFlag.js'
 import { isProcessRunning } from '../utils/genericProcessUtils.js'
 import {
   assertBackgroundSessionNameAvailable,
@@ -14,9 +22,26 @@ import {
   getBackgroundSessionLogPaths,
   listBackgroundSessions,
   markBackgroundSessionKilled,
+  refreshBackgroundSessionStatus,
   refreshBackgroundSessionStatuses,
   resolveBackgroundSession,
+  getBackgroundSessionProcessLiveness,
+  isTerminalBackgroundSession,
+  verifyBackgroundSessionProcessIdentity,
+  type BackgroundSession,
+  type BackgroundSessionProcessIdentity,
+  type BackgroundSessionProcessIdentityOptions,
 } from './bgRegistry.js'
+import {
+  backgroundProcessMarkerToken,
+  BACKGROUND_SESSION_ID_ENV,
+  BACKGROUND_SESSION_LAUNCHER_PID_ENV,
+  generateBackgroundProcessMarker,
+  stripBackgroundProcessMarkerArgs,
+} from './bgRouting.js'
+
+export { waitHandler } from './bgWait.js'
+export type { ParsedWaitInvocation, WaitHandlerOptions, WaitResult } from './bgWait.js'
 
 export type ParsedBackgroundInvocation = {
   name?: string
@@ -44,6 +69,9 @@ export type BuildBackgroundChildProcessConfigInput = {
   processEnv: NodeJS.ProcessEnv
   sessionName?: string
   stdoutLogPath: string
+  backgroundSessionId: string
+  processMarker: string
+  launcherPid?: number
 }
 
 type PrResumeSelector = true | string
@@ -55,6 +83,8 @@ export type BuildBackgroundSessionLaunchDeps = {
 }
 
 const HEAP_RELAUNCHED_ENV = 'OPENCLAUDE_HEAP_RELAUNCHED'
+const HEAP_SIZE_ENV = 'OPENCLAUDE_NODE_MAX_OLD_SPACE_SIZE_MB'
+const DEFAULT_HEAP_SIZE_MB = 8192
 const DEFAULT_TERM_GRACE_MS = 2_000
 const DEFAULT_KILL_GRACE_MS = 2_000
 const DEFAULT_KILL_POLL_INTERVAL_MS = 100
@@ -96,11 +126,27 @@ type FollowLogOptions = StreamLogOptions & {
   pollIntervalMs?: number
   setInterval?: (callback: () => void, ms: number) => LogFollowTimer
   clearInterval?: (timer: LogFollowTimer) => void
+  /**
+   * Cancellation-aware stop probe, called after each log snapshot. The file
+   * streamer stays registry-free: callers inject the session-state check
+   * (see `logsHandler`). A `true` result latches terminal state and runs
+   * one final drain; a `false` result or a thrown error means keep
+   * following. The probe receives the follower's abort signal and must
+   * settle promptly when it fires.
+   */
+  shouldStop?: (signal: AbortSignal) => Promise<boolean>
 }
 
 type StreamLogResult = {
   position: number
   outputOpen: boolean
+  /**
+   * False when the snapshot hit a retryable file error that was swallowed
+   * in follow mode (open, stat, read, or close), or when the read was cut
+   * short by abort or output closure. A final drain only counts as clean
+   * completion when this is true.
+   */
+  complete: boolean
 }
 
 // This must stay in sync with value-consuming CLI flags in main.tsx and related
@@ -159,13 +205,71 @@ const SPACE_OPTIONAL_VALUE_FLAGS = new Set([
   '-r',
 ])
 
-function safeNodeExecArgvForBackground(execArgv: string[]): string[] {
-  return execArgv.filter(
-    arg =>
-      arg === '--expose-gc' ||
-      arg.startsWith('--max-old-space-size') ||
-      arg.startsWith('--heapsnapshot-near-heap-limit'),
+function isNodeExecutable(execPath: string): boolean {
+  return /^node(?:\.exe)?$/i.test(basename(execPath))
+}
+
+function hasNodeFlag(args: string[], flag: string): boolean {
+  return args.some(arg => arg === flag || arg.startsWith(`${flag}=`))
+}
+
+function hasHeapLimitFlag(args: string[]): boolean {
+  return (
+    hasNodeFlag(args, '--max-old-space-size') ||
+    hasNodeFlag(args, '--max-old-space-size-percentage')
   )
+}
+
+function keepBackgroundNodeExecArg(arg: string): boolean {
+  return (
+    arg === '--expose-gc' ||
+    arg.startsWith('--max-old-space-size') ||
+    arg.startsWith('--heapsnapshot-near-heap-limit')
+  )
+}
+
+function isValueTakingHeapExecArg(arg: string): boolean {
+  return (
+    arg === '--max-old-space-size' ||
+    arg === '--max-old-space-size-percentage' ||
+    arg === '--heapsnapshot-near-heap-limit'
+  )
+}
+
+function safeNodeExecArgvForBackground(
+  execPath: string,
+  execArgv: string[],
+  processEnv: NodeJS.ProcessEnv,
+): string[] {
+  const safeArgs: string[] = []
+  for (let i = 0; i < execArgv.length; i++) {
+    const arg = execArgv[i]
+    if (!keepBackgroundNodeExecArg(arg)) continue
+    safeArgs.push(arg)
+    const next = execArgv[i + 1]
+    if (isValueTakingHeapExecArg(arg) && next && !next.startsWith('-')) {
+      i += 1
+      safeArgs.push(next)
+    }
+  }
+  if (!isNodeExecutable(execPath)) return safeArgs
+
+  const nodeOptions = (processEnv.NODE_OPTIONS ?? '')
+    .split(/\s+/)
+    .filter(Boolean)
+  const effectiveArgs = [...safeArgs, ...nodeOptions]
+  if (!hasHeapLimitFlag(effectiveArgs)) {
+    const configuredHeap = Number.parseInt(processEnv[HEAP_SIZE_ENV] ?? '', 10)
+    const heapSize =
+      Number.isSafeInteger(configuredHeap) && configuredHeap > 0
+        ? configuredHeap
+        : DEFAULT_HEAP_SIZE_MB
+    safeArgs.push(`--max-old-space-size=${heapSize}`)
+  }
+  if (!hasNodeFlag(effectiveArgs, '--expose-gc')) {
+    safeArgs.push('--expose-gc')
+  }
+  return safeArgs
 }
 
 export function buildBackgroundChildProcessConfig(
@@ -173,21 +277,34 @@ export function buildBackgroundChildProcessConfig(
 ): BackgroundChildProcessConfig {
   const env: NodeJS.ProcessEnv = {
     ...input.processEnv,
-    CLAUDE_CODE_ENTRYPOINT: 'bg',
-    CLAUDE_CODE_SESSION_KIND: 'bg',
-    CLAUDE_CODE_SESSION_LOG: input.stdoutLogPath,
+    OPENCLAUDE_ENTRYPOINT: 'bg',
+    OPENCLAUDE_SESSION_KIND: 'bg',
+    OPENCLAUDE_SESSION_LOG: input.stdoutLogPath,
     ...(input.sessionName
-      ? { CLAUDE_CODE_SESSION_NAME: input.sessionName }
+      ? { OPENCLAUDE_SESSION_NAME: input.sessionName }
       : {}),
+    [BACKGROUND_SESSION_ID_ENV]: input.backgroundSessionId,
+    [BACKGROUND_SESSION_LAUNCHER_PID_ENV]: String(
+      input.launcherPid ?? process.pid,
+    ),
   }
-  delete env[HEAP_RELAUNCHED_ENV]
+  // Keep the registered detached PID stable under every runtime. The installed
+  // launcher otherwise relaunches itself before finalizer ownership is checked.
+  // Node-only heap flags are still supplied by safeNodeExecArgvForBackground.
+  env[HEAP_RELAUNCHED_ENV] = '1'
+  const childArgs = stripBackgroundProcessMarkerArgs(input.childArgs)
 
   return {
     command: input.execPath,
     args: [
-      ...safeNodeExecArgvForBackground(input.execArgv),
+      ...safeNodeExecArgvForBackground(
+        input.execPath,
+        input.execArgv,
+        input.processEnv,
+      ),
       input.entrypoint,
-      ...input.childArgs,
+      backgroundProcessMarkerToken(input.processMarker),
+      ...childArgs,
     ],
     env,
   }
@@ -279,9 +396,26 @@ function findSessionName(args: string[]): string | undefined {
   return findFlagValue(args, '--name') ?? findFlagValue(args, '-n')
 }
 
+/**
+ * Background session metadata must record the same root `--model` that CLI
+ * startup applies. Nested `aimlapi topup` / `auto-mode critique` flags are not
+ * the session model.
+ */
+export function resolveBackgroundSessionModel(
+  childArgs: readonly string[],
+): string | undefined {
+  return parseModelFlagValue(argsBeforeModelOwningSubcommand(childArgs))
+}
+
+/** Keep registry metadata aligned with the provider selected by CLI startup. */
+export function resolveBackgroundSessionProvider(
+  childArgs: readonly string[],
+): string | undefined {
+  return parseRootOptionValue(childArgs, '--provider')
+}
+
 function hasPrintMode(args: string[]): boolean {
-  const searchable = argsBeforeDelimiter(args)
-  return searchable.includes('--print') || searchable.includes('-p')
+  return hasPrintFlag(args)
 }
 
 function insertBeforePrompt(args: string[], values: string[]): string[] {
@@ -377,7 +511,7 @@ export async function buildBackgroundSessionLaunch(
 export function parseBackgroundInvocation(
   args: string[],
 ): ParsedBackgroundInvocation {
-  let childArgs = stripBackgroundFlag(args)
+  let childArgs = stripBackgroundProcessMarkerArgs(stripBackgroundFlag(args))
   const name = findSessionName(childArgs)?.trim() || undefined
   const promptIndex = findPromptIndex(childArgs)
   const prompt = promptIndex === -1 ? undefined : childArgs[promptIndex]
@@ -427,6 +561,21 @@ function formatCommand(command: string[]): string {
     .join(' ')
 }
 
+export function buildBackgroundSessionDisplayCommand(
+  command: string[],
+  processMarker: string,
+): string[] {
+  const markerToken = backgroundProcessMarkerToken(processMarker)
+  const delimiterIndex = command.indexOf('--')
+  const optionEnd = delimiterIndex === -1 ? command.length : delimiterIndex
+  const markerIndex = command.findIndex(
+    (arg, index) => index < optionEnd && arg === markerToken,
+  )
+  return markerIndex === -1
+    ? [...command]
+    : [...command.slice(0, markerIndex), ...command.slice(markerIndex + 1)]
+}
+
 function printSessionTable(
   sessions: Awaited<ReturnType<typeof listBackgroundSessions>>,
 ): void {
@@ -464,6 +613,33 @@ function normalizeChunkSize(chunkSize: number | undefined): number {
     return LOG_STREAM_CHUNK_SIZE
   }
   return Math.floor(chunkSize)
+}
+
+/**
+ * Awaits `promise` but stops waiting when `signal` fires, resolving null
+ * instead: a stalled filesystem operation cannot wedge a log dump that is
+ * already shutting down. The raced promise keeps its handlers attached
+ * (via Promise.race), so a late rejection is observed; callers must close
+ * any handle the promise eventually yields.
+ */
+async function settleOnAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | null> {
+  if (!signal) return await promise
+  if (signal.aborted) return null
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>(resolve => {
+        onAbort = () => resolve(null)
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
 }
 
 async function waitForDrain(
@@ -517,6 +693,14 @@ async function writeLogBuffer(
   return await waitForDrain(output, signal)
 }
 
+/**
+ * Reads the range [start, endExclusive) from an open log handle to the
+ * output, in chunks. Returns the new position, whether the output is still
+ * open, and whether the range was read in full. A short read before
+ * endExclusive (for example a truncation after stat) reports
+ * complete: false, so a final drain retries instead of declaring
+ * completion on unread bytes.
+ */
 async function streamLogRange(
   handle: LogFileHandle,
   start: number,
@@ -529,7 +713,7 @@ async function streamLogRange(
   let position = start
 
   while (position < endExclusive) {
-    if (options.signal?.aborted) return { position, outputOpen: false }
+    if (options.signal?.aborted) return { position, outputOpen: false, complete: false }
     const bytesToRead = Math.min(chunkSize, endExclusive - position)
     const buffer = createBuffer(bytesToRead)
     if (buffer.length < bytesToRead) {
@@ -538,26 +722,43 @@ async function streamLogRange(
 
     let bytesRead: number
     try {
-      const readResult = await handle.read(buffer, 0, bytesToRead, position)
+      const readResult = await settleOnAbort(
+        handle.read(buffer, 0, bytesToRead, position),
+        options.signal,
+      )
+      if (!readResult) {
+        // Aborted while reading: the caller closes the handle without
+        // awaiting it on abort, since FileHandle.close() waits for the
+        // pending read (verified against Node 24 and Bun 1.4 with a FIFO)
+        // and awaiting it would leave the dump pending after cancellation.
+        return { position, outputOpen: false, complete: false }
+      }
       bytesRead = readResult.bytesRead
     } catch (error) {
       if (!options.continueOnFileError) throw error
-      return { position, outputOpen: true }
+      return { position, outputOpen: true, complete: false }
     }
     if (bytesRead <= 0) break
-    if (options.signal?.aborted) return { position, outputOpen: false }
+    if (options.signal?.aborted) return { position, outputOpen: false, complete: false }
 
     const chunk =
       bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead)
     if (!(await writeLogBuffer(output, chunk, options.signal))) {
-      return { position, outputOpen: false }
+      return { position, outputOpen: false, complete: false }
     }
     position += bytesRead
   }
 
-  return { position, outputOpen: true }
+  return { position, outputOpen: true, complete: position >= endExclusive }
 }
 
+/**
+ * Reads the bytes appended since `offset` in one snapshot (from 0 when the
+ * file was truncated below the offset). In follow mode
+ * (`continueOnFileError`) a file error is swallowed and reported as an
+ * incomplete snapshot at the old offset, so the follower retries on the
+ * next tick instead of failing or declaring completion.
+ */
 async function streamLogSnapshot(
   path: string,
   offset: number,
@@ -565,34 +766,69 @@ async function streamLogSnapshot(
 ): Promise<StreamLogResult> {
   let handle: LogFileHandle
   try {
-    handle = await (options.openFile ?? open)(path, 'r')
+    const openPromise = (options.openFile ?? open)(path, 'r')
+    const opened = await settleOnAbort(openPromise, options.signal)
+    if (!opened) {
+      // Aborted while opening: the open may still complete later, so
+      // close the handle then instead of leaking the descriptor. A late
+      // failure is swallowed; the dump reports no output and incomplete.
+      void openPromise.then(
+        lateHandle => lateHandle.close().catch(() => {}),
+        () => {},
+      )
+      return { position: offset, outputOpen: false, complete: false }
+    }
+    handle = opened
   } catch (error) {
     if (!options.continueOnFileError) throw error
     // Keep following; the child may create or rotate the file later.
-    return { position: offset, outputOpen: true }
+    return { position: offset, outputOpen: true, complete: false }
   }
 
-  let result: StreamLogResult = { position: offset, outputOpen: true }
+  let result: StreamLogResult = {
+    position: offset,
+    outputOpen: true,
+    complete: false,
+  }
   try {
-    const { size } = await handle.stat()
+    const stat = await settleOnAbort(handle.stat(), options.signal)
+    if (!stat) {
+      // Aborted while stating: the finally below closes the handle.
+      return { position: offset, outputOpen: false, complete: false }
+    }
+    const { size } = stat
     const start = size < offset ? 0 : offset
     result =
       size <= start
-        ? { position: start, outputOpen: true }
+        ? { position: start, outputOpen: true, complete: true }
         : await streamLogRange(handle, start, size, options)
-    return result
   } catch (error) {
     if (!options.continueOnFileError) throw error
-    return result
+    result = { ...result, complete: false }
   } finally {
-    if (options.continueOnFileError) {
-      await handle.close().catch(() => undefined)
+    if (options.signal?.aborted) {
+      // Aborted while a read is pending: FileHandle.close() waits for the
+      // pending read (verified against Node 24 and Bun 1.4 with a FIFO),
+      // so awaiting it here would leave the dump pending after
+      // cancellation. Let the close finish in the background once the
+      // read settles; the dump already reports no output and incomplete,
+      // so a late close failure changes nothing.
+      void handle.close().catch(() => {})
+    } else if (options.continueOnFileError) {
+      await handle.close().catch(() => {
+        result = { ...result, complete: false }
+      })
     } else {
       await handle.close()
     }
   }
+  return result
 }
 
+/**
+ * Prints the whole log file from the start and returns the byte offset
+ * reached, so a follower can continue from there.
+ */
 export async function printExistingLog(
   path: string,
   options: StreamLogOptions = {},
@@ -601,6 +837,15 @@ export async function printExistingLog(
   return result.position
 }
 
+/**
+ * Follows a log file, polling for appended bytes. Each tick is serialized
+ * as snapshot -> stop probe -> final drain -> cleanup, so one offset is
+ * never read concurrently. Once `shouldStop` reports terminal state the
+ * result is latched: later ticks retry the final drain without probing
+ * again, even if a later probe would report non-terminal. The follower also
+ * stops when the output closes (observed directly or while a probe is
+ * pending), on SIGINT/SIGTERM, or when the caller's abort signal fires.
+ */
 export async function followLogFile(
   path: string,
   offset: number,
@@ -611,6 +856,7 @@ export async function followLogFile(
   let position = offset
   let reading = false
   let stopped = false
+  let terminalLatched = false
   let timer: LogFollowTimer | undefined
   let activePoll: Promise<void> | undefined
 
@@ -622,6 +868,7 @@ export async function followLogFile(
       cleanupController.abort()
       process.off('SIGINT', cleanup)
       process.off('SIGTERM', cleanup)
+      output.off('close', cleanup)
       options.signal?.removeEventListener('abort', cleanup)
       const pendingPoll = activePoll
       if (pendingPoll) {
@@ -636,6 +883,9 @@ export async function followLogFile(
       reading = true
       const pollPromise = (async () => {
         try {
+          // Serialized per tick: read current snapshot -> probe stop state
+          // -> read final snapshot -> cleanup. No overlapping polls or
+          // concurrent reads of one offset.
           const result = await streamLogSnapshot(path, position, {
             ...options,
             output,
@@ -643,7 +893,46 @@ export async function followLogFile(
             continueOnFileError: true,
           })
           position = result.position
-          if (!result.outputOpen) cleanup()
+          if (!result.outputOpen) {
+            cleanup()
+            return
+          }
+          if (stopped) return
+          if (isOutputClosed(output)) {
+            cleanup()
+            return
+          }
+          if (!options.shouldStop) return
+
+          if (!terminalLatched) {
+            try {
+              terminalLatched = await options.shouldStop(
+                cleanupController.signal,
+              )
+            } catch {
+              // A failed probe is unknown state, never terminal success.
+              if (stopped) return
+              terminalLatched = false
+            }
+          }
+          if (stopped || !terminalLatched) return
+
+          // Terminal state latched: drain once more from the current
+          // offset. A retryable drain error keeps following so the next
+          // tick retries the drain from the same offset — without probing
+          // again — instead of declaring completion on an unread log.
+          const drain = await streamLogSnapshot(path, position, {
+            ...options,
+            output,
+            signal: cleanupController.signal,
+            continueOnFileError: true,
+          })
+          position = drain.position
+          if (!drain.outputOpen) {
+            cleanup()
+            return
+          }
+          if (drain.complete) cleanup()
         } finally {
           reading = false
         }
@@ -656,7 +945,8 @@ export async function followLogFile(
 
     process.once('SIGINT', cleanup)
     process.once('SIGTERM', cleanup)
-    if (options.signal?.aborted) {
+    output.once('close', cleanup)
+    if (options.signal?.aborted || isOutputClosed(output)) {
       cleanup()
       return
     }
@@ -720,6 +1010,10 @@ export async function terminateBackgroundProcessTree(
     termGraceMs?: number
     killGraceMs?: number
     pollIntervalMs?: number
+    verifyBeforeSignal?: (
+      pid: number,
+      signal: string | number,
+    ) => Promise<'matches' | 'not-running'>
   },
 ): Promise<void> {
   const isProcessAlive = options?.isProcessAlive ?? isProcessRunning
@@ -728,7 +1022,13 @@ export async function terminateBackgroundProcessTree(
   const pollIntervalMs =
     options?.pollIntervalMs ?? DEFAULT_KILL_POLL_INTERVAL_MS
 
-  if (!isProcessAlive(pid)) return
+  if (options?.verifyBeforeSignal) {
+    if ((await options.verifyBeforeSignal(pid, 'SIGTERM')) === 'not-running') {
+      return
+    }
+  } else if (!isProcessAlive(pid)) {
+    return
+  }
   await killTree(pid, 'SIGTERM')
   if (
     await waitForProcessExit(pid, {
@@ -741,6 +1041,9 @@ export async function terminateBackgroundProcessTree(
     return
   }
 
+  if ((await options?.verifyBeforeSignal?.(pid, 'SIGKILL')) === 'not-running') {
+    return
+  }
   await killTree(pid, 'SIGKILL')
   if (
     await waitForProcessExit(pid, {
@@ -756,13 +1059,172 @@ export async function terminateBackgroundProcessTree(
   throw new Error(`Process ${pid} did not exit after SIGKILL`)
 }
 
+type BackgroundSessionTerminationOptions = BackgroundSessionProcessIdentityOptions & {
+  killTree?: (pid: number, signal: string | number) => Promise<void>
+  sleep?: (ms: number) => Promise<void>
+  termGraceMs?: number
+  killGraceMs?: number
+  pollIntervalMs?: number
+  verifySessionIdentity?: (
+    session: BackgroundSession,
+  ) => BackgroundSessionProcessIdentity
+}
+
+function unverifiedProcessError(
+  session: BackgroundSession,
+  reason: string,
+): Error {
+  const action =
+    session.processMarker === undefined
+      ? `This older background session could not be verified safely. Restart it to use stronger process identity, or terminate PID ${session.pid} manually after confirming ownership.`
+      : 'Re-run `openclaude ps` and retry after confirming the session identity.'
+  return new Error(
+    `OpenClaude refused to signal an unverified process for background session ${session.id} (PID ${session.pid}): ${reason}. ${action}`,
+  )
+}
+
+export async function terminateBackgroundSessionProcessTree(
+  session: BackgroundSession,
+  options: BackgroundSessionTerminationOptions = {},
+): Promise<void> {
+  const getLiveness = (pid: number) =>
+    getBackgroundSessionProcessLiveness(pid, options)
+
+  await terminateBackgroundProcessTree(session.pid, {
+    ...options,
+    isProcessAlive: pid => getLiveness(pid) !== 'not-running',
+    verifyBeforeSignal: async pid => {
+      const identity = verifySelectedBackgroundSessionIdentity(session, options)
+      if (pid !== session.pid) {
+        throw unverifiedProcessError(
+          session,
+          'the identity check did not correspond to the selected session and PID',
+        )
+      }
+      return authorizeBackgroundSessionSignal(session, identity)
+    },
+  })
+}
+
+function verifySelectedBackgroundSessionIdentity(
+  session: BackgroundSession,
+  options: BackgroundSessionTerminationOptions,
+): BackgroundSessionProcessIdentity {
+  let identity: BackgroundSessionProcessIdentity
+  if (options.verifySessionIdentity) {
+    try {
+      identity = options.verifySessionIdentity(session)
+    } catch {
+      throw unverifiedProcessError(
+        session,
+        'the live process identity could not be read',
+      )
+    }
+  } else {
+    identity = verifyBackgroundSessionProcessIdentity(session, options)
+  }
+  if (
+    identity.backgroundSessionId !== session.id ||
+    identity.pid !== session.pid
+  ) {
+    throw unverifiedProcessError(
+      session,
+      'the identity check did not correspond to the selected session and PID',
+    )
+  }
+  return identity
+}
+
+function authorizeBackgroundSessionSignal(
+  session: BackgroundSession,
+  identity: BackgroundSessionProcessIdentity,
+): 'matches' | 'not-running' {
+  if (identity.state === 'not-running') return 'not-running'
+  if (identity.state === 'matches') return 'matches'
+  throw unverifiedProcessError(
+    session,
+    identity.state === 'mismatch'
+      ? 'the PID now belongs to a different process'
+      : 'the live process identity could not be read',
+  )
+}
+
+export async function killBackgroundSession(
+  session: BackgroundSession,
+  options: BackgroundSessionTerminationOptions & {
+    markKilled?: (session: BackgroundSession) => Promise<BackgroundSession>
+  } = {},
+): Promise<BackgroundSession> {
+  const markKilled =
+    options.markKilled ??
+    (async (selected: BackgroundSession) =>
+      await markBackgroundSessionKilled(selected.id))
+
+  if (session.status !== 'stale' && isTerminalBackgroundSession(session)) {
+    return await markKilled(session)
+  }
+
+  const identity = verifySelectedBackgroundSessionIdentity(session, options)
+  const authorization = authorizeBackgroundSessionSignal(session, identity)
+  if (
+    authorization === 'matches' &&
+    session.status === 'stale' &&
+    session.processMarker === undefined
+  ) {
+    throw unverifiedProcessError(
+      session,
+      'this older session was already stale, so its PID ownership cannot be re-established safely',
+    )
+  }
+  if (authorization === 'matches') {
+    await terminateBackgroundSessionProcessTree(session, options)
+  }
+
+  return await markKilled(session)
+}
+
+type ConfirmBackgroundSessionLaunchOptions = {
+  isProcessAlive?: (pid: number) => boolean
+  refreshStatuses?: () => Promise<BackgroundSession[]>
+  resolveSession?: (id: string) => Promise<BackgroundSession>
+}
+
+export async function confirmBackgroundSessionLaunch(
+  session: BackgroundSession,
+  options: ConfirmBackgroundSessionLaunchOptions = {},
+): Promise<BackgroundSession> {
+  if ((options.isProcessAlive ?? isProcessRunning)(session.pid)) return session
+
+  await (options.refreshStatuses ?? refreshBackgroundSessionStatuses)()
+  const resolved = await (
+    options.resolveSession ?? resolveBackgroundSession
+  )(session.id)
+  if (resolved.status === 'stale') {
+    throw new Error(
+      `Background session ${session.id} exited before finalization was installed. ` +
+        `Logs were retained at ${session.stdoutLogPath} and ${session.stderrLogPath}.`,
+    )
+  }
+  return resolved
+}
+
 export async function psHandler(_args: string[]): Promise<void> {
   const sessions = await refreshBackgroundSessionStatuses()
   printSessionTable(sessions)
 }
 
+/**
+ * Implements `openclaude logs <id-or-name> [-f]`: prints the selected
+ * session's log, and in follow mode keeps following until the pinned
+ * session reaches a terminal state (then drains its final bytes), the
+ * output closes, or the process is interrupted. The session id and log
+ * path are pinned at startup, so a later reuse of the session name cannot
+ * redirect the follower. The optional abort signal stops a follow without
+ * waiting for the next poll tick.
+ */
 export async function logsHandler(
   args: string[] | string | undefined,
+  options?: { signal?: AbortSignal },
 ): Promise<void> {
   const parsed = parseLogsInvocation(normalizeArgs(args))
   if (!parsed.target) fail('Usage: openclaude logs <id-or-name> [-f]')
@@ -780,12 +1242,27 @@ export async function logsHandler(
   try {
     offset = await printExistingLog(logPath, {
       continueOnFileError: parsed.follow,
+      // In follow mode, aborting must also release a drain wait stuck in
+      // the initial dump; otherwise the handler could print more bytes
+      // after cancellation once stdout drains. Non-follow mode has no
+      // abort signal, so its dump is unchanged.
+      signal: parsed.follow ? options?.signal : undefined,
     })
   } catch (error) {
     fail(`Failed to read log file: ${errorMessage(error)}`)
   }
   if (parsed.follow) {
-    await followLogFile(logPath, offset)
+    // The session id and log path are pinned here: the stop probe refreshes
+    // only this exact session, even if the name is later reused.
+    await followLogFile(logPath, offset, {
+      signal: options?.signal,
+      shouldStop: async signal => {
+        const refreshed = await refreshBackgroundSessionStatus(session.id, {
+          signal,
+        })
+        return refreshed !== null && isTerminalBackgroundSession(refreshed)
+      },
+    })
   }
 }
 
@@ -805,26 +1282,31 @@ export async function attachHandler(
 
 export async function killHandler(
   args: string[] | string | undefined,
+  options: { retentionSettingsReady?: boolean } = {},
 ): Promise<void> {
   const target = normalizeArgs(args)[0]
   if (!target) fail('Usage: openclaude kill <id-or-name>')
 
   await refreshBackgroundSessionStatuses()
   const session = await resolveSessionOrExit(target)
-  if (session.status === 'unknown' && isProcessRunning(session.pid)) {
+  const killed = await killBackgroundSession(session).catch(error => {
     fail(
-      `Cannot safely kill background session ${session.id}: process identity could not be verified`,
+      `Failed to kill background session ${session.id}: ${errorMessage(error)}`,
     )
-  }
-  if (session.status === 'running' && isProcessRunning(session.pid)) {
-    await terminateBackgroundProcessTree(session.pid).catch(error => {
-      fail(
-        `Failed to kill background session ${session.id}: ${errorMessage(error)}`,
+  })
+  if (options.retentionSettingsReady !== false) {
+    try {
+      const { runBackgroundSessionRetention } = await import(
+        '../utils/cleanup.js'
       )
-    })
+      await runBackgroundSessionRetention({
+        trigger: 'explicit-kill',
+        sessionId: killed.id,
+      })
+    } catch {
+      // A retention failure must not replace the successful kill outcome.
+    }
   }
-
-  const killed = await markBackgroundSessionKilled(session.id)
   console.log(`Killed background session ${killed.id}.`)
 }
 
@@ -841,6 +1323,7 @@ export async function handleBgFlag(args: string[]): Promise<void> {
   }
 
   const id = backgroundSessionId()
+  const processMarker = generateBackgroundProcessMarker()
   const { childArgs, sessionId } = await buildBackgroundSessionLaunch(
     parsed.childArgs,
     randomUUID(),
@@ -861,6 +1344,9 @@ export async function handleBgFlag(args: string[]): Promise<void> {
     processEnv: process.env,
     sessionName: parsed.name,
     stdoutLogPath: logPaths.stdoutLogPath,
+    backgroundSessionId: id,
+    processMarker,
+    launcherPid: process.pid,
   })
 
   let stdoutFd: number | undefined
@@ -906,15 +1392,16 @@ export async function handleBgFlag(args: string[]): Promise<void> {
   }
 
   const command = [childConfig.command, ...childConfig.args]
-  const session = await createBackgroundSession({
+  let session = await createBackgroundSession({
     id,
     name: parsed.name,
     pid: child.pid,
     cwd: process.cwd(),
     command,
-    provider: findFlagValue(childArgs, '--provider'),
-    model: findFlagValue(childArgs, '--model'),
+    provider: resolveBackgroundSessionProvider(childArgs),
+    model: resolveBackgroundSessionModel(childArgs),
     sessionId,
+    processMarker,
     stdoutLogPath: logPaths.stdoutLogPath,
     stderrLogPath: logPaths.stderrLogPath,
     logFilesPrecreated: true,
@@ -924,12 +1411,25 @@ export async function handleBgFlag(args: string[]): Promise<void> {
     fail(errorMessage(error))
   })
 
-  console.log(`Started background session ${session.id}.`)
+  session = await confirmBackgroundSessionLaunch(session).catch(error => {
+    fail(errorMessage(error))
+  })
+
+  console.log(
+    isTerminalBackgroundSession(session)
+      ? `Background session ${session.id} finished with status ${session.status}.`
+      : `Started background session ${session.id}.`,
+  )
   if (session.name) console.log(`Name: ${session.name}`)
   console.log(`PID: ${session.pid}`)
   console.log(`Logs: ${session.stdoutLogPath}`)
   console.log(`Follow: openclaude logs ${session.id} -f`)
   console.log(
-    `Command: ${formatCommand([basename(childConfig.command), ...childConfig.args])}`,
+    `Command: ${formatCommand(
+      buildBackgroundSessionDisplayCommand([
+        basename(childConfig.command),
+        ...childConfig.args,
+      ], processMarker),
+    )}`,
   )
 }

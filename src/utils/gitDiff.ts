@@ -210,8 +210,11 @@ export function parseGitDiff(
     // Stop after MAX_FILES
     if (result.size >= MAX_FILES) break
 
-    // Skip files larger than 1MB
-    if (fileDiff.length > MAX_DIFF_SIZE_BYTES) {
+    // Skip files larger than 1MB. Measure UTF-8 bytes, not String.length:
+    // `.length` counts UTF-16 code units, which undercounts multibyte content
+    // (CJK/emoji are 3-4 bytes each) by up to ~4x and would let a multi-MB
+    // single-file diff slip past this cap.
+    if (Buffer.byteLength(fileDiff, 'utf8') > MAX_DIFF_SIZE_BYTES) {
       continue
     }
 
@@ -496,13 +499,13 @@ export function parseRawDiffToToolUseDiff(
 /**
  * Determine the best ref to diff against for a PR-like diff.
  * Priority:
- * 1. CLAUDE_CODE_BASE_REF env var (set externally, e.g. by CCR managed containers)
+ * 1. OPENCLAUDE_BASE_REF env var (set externally, e.g. by CCR managed containers)
  * 2. Merge base with the default branch (best guess)
  * 3. HEAD (fallback if merge-base fails)
  */
 async function getDiffRef(gitRoot: string): Promise<string> {
   const baseBranch =
-    process.env.CLAUDE_CODE_BASE_REF || (await getDefaultBranch())
+    process.env.OPENCLAUDE_BASE_REF || (await getDefaultBranch())
   const { stdout, code } = await execFileNoThrowWithCwd(
     gitExe(),
     ['--no-optional-locks', 'merge-base', 'HEAD', baseBranch],

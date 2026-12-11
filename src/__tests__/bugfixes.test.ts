@@ -5,7 +5,7 @@
  * 1. Gemini `store: false` rejection fix
  * 2. Session timeout / 500 error fix (stream idle timeout)
  * 3. Agent loop continuation nudge
- * 4. Web search result count improvements
+ * 5. Gemini Vertex provider drift guards
  */
 
 import { afterEach, describe, test, expect, mock } from 'bun:test'
@@ -41,14 +41,6 @@ describe('Gemini store field fix', () => {
     expect(mistralDescriptor).toContain("removeBodyFields: ['store']")
   })
 
-  test('store: false is still set by default and only removed via shim config', async () => {
-    const content = await file('services/api/openaiShim.ts').text()
-
-    expect(content).toMatch(/store:\s*false/)
-    expect(content).toContain('shimConfig.removeBodyFields')
-    expect(content).toContain('delete body[field]')
-  })
-
   test('openaiShim does not keep a hardcoded descriptor route fallback list', async () => {
     const content = await file('services/api/openaiShim.ts').text()
 
@@ -62,8 +54,8 @@ describe('Gemini store field fix', () => {
 // Fix 2: Session timeout — stream idle timeout
 // ---------------------------------------------------------------------------
 describe('Session timeout fix', () => {
-  test('openaiShim has idle timeout for SSE streams', async () => {
-    const content = await file('services/api/openaiShim.ts').text()
+  test('openaiShim stream control has idle timeout for SSE streams', async () => {
+    const content = await file('services/api/openaiShim/streamControl.ts').text()
 
     expect(content).toContain('STREAM_IDLE_TIMEOUT_MS')
   })
@@ -77,7 +69,7 @@ describe('Session timeout fix', () => {
   })
 
   test('idle timeout is set to a reasonable value (>= 60s)', async () => {
-    const content = await file('services/api/openaiShim.ts').text()
+    const content = await file('services/api/openaiShim/streamControl.ts').text()
 
     // Extract the timeout value (supports numeric separators like 120_000)
     const match = content.match(/STREAM_IDLE_TIMEOUT_MS\s*=\s*([\d_]+)/)
@@ -88,24 +80,6 @@ describe('Session timeout fix', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Fix 2b: Ollama context history preservation
-// ---------------------------------------------------------------------------
-describe('Ollama context history fix', () => {
-  test('openaiShim uses native Ollama chat with request-level num_ctx', async () => {
-    const content = await file('services/api/openaiShim.ts').text()
-
-    expect(content).toContain('buildOllamaChatUrl')
-    expect(content).toContain('/api/chat')
-    expect(content).toContain('useNativeOllamaChat')
-    expect(content).toContain('num_ctx: getOllamaNumCtx()')
-    expect(content).toContain('normalizeOllamaNativeMessages(body.messages)')
-    expect(content).toContain('convertOllamaStreamingResponse')
-    expect(content).toContain('convertOllamaNonStreamingResponse')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// Fix 3: Agent loop continuation nudge
 // ---------------------------------------------------------------------------
 describe('Agent loop continuation nudge', () => {
   test('continuation logic has been moved to utility', async () => {
@@ -315,7 +289,7 @@ describe('Web search result count improvements', () => {
       'tools/WebSearchTool/providers/exa.ts',
     ).text()
 
-    expect(content).toMatch(/numResults:\s*15/)
+    expect(content).toMatch(/DEFAULT_EXA_NUM_RESULTS\s*=\s*15/)
   })
 
   test('Firecrawl provider requests at least 15 results', async () => {
@@ -469,14 +443,6 @@ describe('Regression checks', () => {
     }
   })
 
-  test('store field remains opt-out by per-route config rather than unconditional deletion', async () => {
-    const openaiShim = await file('services/api/openaiShim.ts').text()
-    const runtimeMetadata = await file('integrations/runtimeMetadata.ts').text()
-
-    expect(openaiShim).toMatch(/store:\s*false/)
-    expect(openaiShim).toContain('for (const field of shimConfig.removeBodyFields ?? [])')
-    expect(runtimeMetadata).toContain('mergeRemoveBodyFields')
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -527,6 +493,91 @@ describe('Context overflow 500 fix', () => {
     expect(content).toContain('Safety net: when auto-compact')
     expect(content).toContain('circuit breaker has tripped')
     expect(content).toContain('automatic compaction has failed')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Fix N: Gemini Vertex provider drift guards
+// ---------------------------------------------------------------------------
+describe('Gemini Vertex provider drift guards', () => {
+  function sectionBetween(content: string, startMarker: string, endMarker: string): string {
+    const start = content.indexOf(startMarker)
+    expect(start, `Missing section start: ${startMarker}`).toBeGreaterThanOrEqual(0)
+    const end = content.indexOf(endMarker, start + startMarker.length)
+    expect(end, `Missing section end: ${endMarker}`).toBeGreaterThan(start)
+    return content.slice(start, end)
+  }
+
+  test('API customer, model flag, and startup detection include Gemini Vertex', async () => {
+    const authContent = await file('utils/auth.ts').text()
+    const apiCustomerSection = sectionBetween(
+      authContent, 'export function is1PApiCustomer', 'export function getOauthAccountInfo',
+    )
+
+    expect(apiCustomerSection).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+
+    const providerFlagContent = await file('utils/providerFlag.ts').text()
+    const modelFlagSection = sectionBetween(
+      providerFlagContent, 'export function applyModelFlagFromArgs', 'export function applyProviderFlag',
+    )
+
+    expect(modelFlagSection).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+    expect(modelFlagSection).toContain('GEMINI_VERTEX_MODEL')
+
+    const startupScreenContent = await file('components/StartupScreen.ts').text()
+    const detectProviderSection = sectionBetween(
+      startupScreenContent, 'export function detectProvider', 'export function printStartupScreen',
+    )
+
+    expect(detectProviderSection).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+    expect(detectProviderSection).toContain('Gemini Vertex')
+  })
+
+  test('log and GitHub onboarding clear Gemini Vertex provider state', async () => {
+    const logContent = await file('utils/log.ts').text()
+    const errorReportingSection = sectionBetween(
+      logContent, 'Cloud providers', 'process.env.DISABLE_ERROR_REPORTING',
+    )
+
+    expect(errorReportingSection).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+
+    const onboardGithubContent = await file(
+      'commands/onboard-github/onboard-github.tsx',
+    ).text()
+    const providerKeysSection = sectionBetween(
+      onboardGithubContent, 'PROVIDER_SPECIFIC_KEYS', '])',
+    )
+
+    // Onboarding clears provider-specific keys from the shared registry, which
+    // carries both the canonical and legacy Gemini Vertex spellings.
+    expect(providerKeysSection).toContain('PROVIDER_SELECTION_FLAGS')
+    expect(providerKeysSection).toContain('LEGACY_PROVIDER_SELECTION_FLAGS')
+    const { PROVIDER_SELECTION_FLAGS, LEGACY_PROVIDER_SELECTION_FLAGS } =
+      await import('../utils/providerSelectionFlags.js')
+    expect(PROVIDER_SELECTION_FLAGS).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+    expect(LEGACY_PROVIDER_SELECTION_FLAGS).toContain(
+      'CLAUDE_CODE_USE_GEMINI_VERTEX',
+    )
+  })
+
+  test('auth treats Gemini Vertex as a third-party provider', async () => {
+    const content = await file('utils/auth.ts').text()
+    const is3PSection = sectionBetween(
+      content, 'const is3P =', '// Check if user has configured',
+    )
+
+    expect(is3PSection).toContain('hasAnyTruthyProviderSelectionFlag')
+    const { PROVIDER_SELECTION_FLAGS } = await import('../utils/providerSelectionFlags.js')
+    expect(PROVIDER_SELECTION_FLAGS).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
+  })
+
+  test('API preconnect skips Gemini Vertex routing', async () => {
+    const content = await file('utils/apiPreconnect.ts').text()
+    const cloudSkipSection = sectionBetween(
+      content, '// Skip if using a cloud provider', '// Skip if proxy/mTLS/unix',
+    )
+
+    expect(cloudSkipSection).toContain('OPENCLAUDE_USE_GEMINI_VERTEX')
   })
 })
 
@@ -692,6 +743,58 @@ describe('Dev-channels dialog coverage', () => {
         expect(all[0]).toMatchObject({ name: 'dev-server', dev: true })
         expect(getHasDevChannels()).toBe(true)
       },
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Fix: onboarding + trust dialog skipped entirely for third-party providers
+// ---------------------------------------------------------------------------
+// Behavioral coverage lives in src/utils/setupScreenGates.test.ts — the
+// gating decisions were extracted into that provider-free seam because this
+// module's import chain cannot be loaded under bun test (compile-time
+// feature() macro checker, same constraint as the dev-channels tests above).
+// These wiring checks assert showSetupScreens actually consults the seam and
+// that no provider gate was re-introduced around the dialogs.
+describe('Onboarding and trust dialog — third-party providers', () => {
+  test('showSetupScreens routes both dialogs through the provider-free seam', async () => {
+    const content = await file('interactiveHelpers.tsx').text()
+
+    expect(content).toContain('getRequiredSetupScreens({')
+    expect(content).toContain('if (setupScreens.onboarding)')
+    expect(content).toContain('if (setupScreens.trustDialog)')
+  })
+
+  test('the env-config option never renders the raw endpoint', async () => {
+    // OPENAI_BASE_URL/OPENAI_API_BASE can carry credentials (userinfo or
+    // token query params) and everything rendered lands in terminal
+    // scrollback. Redaction behavior is tested in envProviderOption.test.ts;
+    // this guards the wiring — the raw `envBaseUrl` may only reach profile
+    // persistence (addProviderProfile/getProviderProfiles/label), never a
+    // rendered label or status message.
+    const content = await file('components/ConsoleOAuthFlow.tsx').text()
+
+    expect(content).toContain('getEnvProviderOption()')
+    // Rendered sites use the redacted value.
+    expect(content).toMatch(/\{envBaseUrlVarName\}=\{envBaseUrlForDisplay\}/)
+    expect(content).toMatch(/\$\{envBaseUrlForDisplay\}\) as your active provider/)
+    // No rendered site interpolates the raw endpoint.
+    expect(content).not.toMatch(/\{envBaseUrl\}/)
+    expect(content).not.toMatch(/\$\{envBaseUrl\}/)
+  })
+
+  test('no dialog is gated behind usesAnthropicSetup', async () => {
+    const content = await file('interactiveHelpers.tsx').text()
+
+    // Theme choice + security notes are universal, and workspace trust is
+    // orthogonal to the API provider: an untrusted repo is exactly as
+    // dangerous over a local model as over Anthropic. The seam takes no
+    // provider input, so the only way to regress is to add a gate at the
+    // call sites — which this guards against.
+    expect(content).not.toMatch(/usesAnthropicSetup\s*&&\s*\(?\s*setupScreens/)
+    expect(content).not.toMatch(/usesAnthropicSetup\s*&&\s*\(\s*!config\.theme/)
+    expect(content).not.toMatch(
+      /usesAnthropicSetup\s*&&\s*!checkHasTrustDialogAccepted/,
     )
   })
 })

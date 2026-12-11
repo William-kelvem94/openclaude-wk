@@ -5,6 +5,7 @@ import {
   resolveActiveRouteIdFromEnv,
 } from '../../integrations/routeMetadata.js'
 import { isEnvTruthy } from '../envUtils.js'
+import { isFirstPartyAnthropicBaseUrlForEnv } from '../anthropicBaseUrl.js'
 
 // Legacy provider categories that older model/status/runtime callers still
 // consume. Descriptor route ids are the newer source of truth, but we keep
@@ -16,6 +17,7 @@ export type LegacyAPIProvider =
   | 'foundry'
   | 'openai'
   | 'gemini'
+  | 'gemini-vertex'
   | 'github'
   | 'codex'
   | 'nvidia-nim'
@@ -29,7 +31,8 @@ export type LegacyAPIProvider =
 export type APIProvider = LegacyAPIProvider
 
 export function getAPIProvider(): LegacyAPIProvider {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)) {
+  if (isEnvTruthy(process.env.OPENCLAUDE_USE_GEMINI_VERTEX)) return 'gemini-vertex'
+  if (isEnvTruthy(process.env.OPENCLAUDE_USE_FOUNDRY)) {
     return 'foundry'
   }
 
@@ -38,6 +41,8 @@ export function getAPIProvider(): LegacyAPIProvider {
   switch (activeRouteId) {
     case 'gemini':
       return 'gemini'
+    case 'gemini-vertex':
+      return 'gemini-vertex'
     case 'mistral':
       return 'mistral'
     case 'github':
@@ -82,14 +87,22 @@ export function getAPIProvider(): LegacyAPIProvider {
 }
 
 export function usesAnthropicAccountFlow(): boolean {
-  return getAPIProvider() === 'firstParty'
+  return isFirstPartyAnthropicProvider()
+}
+
+export function isFirstPartyAnthropicProvider(): boolean {
+  return getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl()
+}
+
+export function isCustomAnthropicProvider(): boolean {
+  return getAPIProvider() === 'firstParty' && !isFirstPartyAnthropicBaseUrl()
 }
 
 /**
  * Returns true when the GitHub provider should use Anthropic's native API
  * format instead of the OpenAI-compatible shim.
  *
- * Enabled when CLAUDE_CODE_USE_GITHUB=1 and the model string contains "claude-"
+ * Enabled when OPENCLAUDE_USE_GITHUB=1 and the model string contains "claude-"
  * anywhere (handles bare names like "claude-sonnet-4" and compound formats like
  * "github:copilot:claude-sonnet-4" or any future provider-prefixed variants).
  *
@@ -98,7 +111,7 @@ export function usesAnthropicAccountFlow(): boolean {
  * per-turn token costs by caching the system prompt and tool definitions.
  */
 export function isGithubNativeAnthropicMode(resolvedModel?: string): boolean {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB)) return false
+  if (!isEnvTruthy(process.env.OPENCLAUDE_USE_GITHUB)) return false
   const model = resolvedModel?.trim() || process.env.OPENAI_MODEL?.trim() || ''
   return model.toLowerCase().includes('claude-')
 }
@@ -119,18 +132,5 @@ export function getAPIProviderForStatsig(): AnalyticsMetadata_I_VERIFIED_THIS_IS
  * (or api-staging.anthropic.com for ant users).
  */
 export function isFirstPartyAnthropicBaseUrl(): boolean {
-  const baseUrl = process.env.ANTHROPIC_BASE_URL
-  if (!baseUrl) {
-    return true
-  }
-  try {
-    const host = new URL(baseUrl).host
-    const allowedHosts = ['api.anthropic.com']
-    if (process.env.USER_TYPE === 'ant') {
-      allowedHosts.push('api-staging.anthropic.com')
-    }
-    return allowedHosts.includes(host)
-  } catch {
-    return false
-  }
+  return isFirstPartyAnthropicBaseUrlForEnv(process.env)
 }

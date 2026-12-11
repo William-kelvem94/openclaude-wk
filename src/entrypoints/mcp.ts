@@ -1,13 +1,15 @@
+// Mirror legacy CLAUDE_* env names before the default below is applied.
+import '../utils/envRebrandBootstrap.js'
+
 // OpenClaude: disable experimental API betas by default.
 // Tool search (defer_loading), global cache scope, and context management
 // require internal API support not available to external accounts → 500.
-// Users can opt-in with CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=false.
+// Users can opt-in with OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS=false.
 // eslint-disable-next-line custom-rules/no-top-level-side-effects
-process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS ??= 'true'
+process.env.OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS ??= 'true'
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { ZodError } from 'zod'
+import { ZodError } from 'zod/v4'
 import {
   CallToolRequestSchema,
   type CallToolResult,
@@ -19,6 +21,7 @@ import { getDefaultAppState } from 'src/state/AppStateStore.js'
 import review from '../commands/review.js'
 import type { Command } from '../commands.js'
 import { getMcpToolsCommandsAndResources } from '../services/mcp/client.js'
+import { createMcpStdioServerTransport } from '../services/mcp/stdioTransport.js'
 import type { MCPServerConnection } from '../services/mcp/types.js'
 import {
   findToolByName,
@@ -35,7 +38,7 @@ import { getMainLoopModel } from '../utils/model/model.js'
 import { hasPermissionsToUseTool } from '../utils/permissions/permissions.js'
 import { setCwd } from '../utils/Shell.js'
 import { jsonStringify } from '../utils/slowOperations.js'
-import { getErrorParts } from '../utils/toolErrors.js'
+import { formatMcpValidationError, getErrorParts } from '../utils/toolErrors.js'
 import { zodToJsonSchema } from '../utils/zodToJsonSchema.js'
 
 type ToolInput = Tool['inputSchema']
@@ -53,7 +56,7 @@ export function getCombinedTools(
   return [...mcpTools, ...deduplicatedBuiltins]
 }
 
-export async function loadReexposedMcpTools(): Promise<{
+export async function loadReexposedMcpTools(workingDirectory?: string): Promise<{
   mcpClients: MCPServerConnection[]
   mcpTools: InternalTool[]
 }> {
@@ -64,7 +67,7 @@ export async function loadReexposedMcpTools(): Promise<{
   await getMcpToolsCommandsAndResources(({ client, tools: clientTools }) => {
     mcpClients.push(client)
     mcpTools.push(...clientTools)
-  })
+  }, undefined, workingDirectory)
 
   return { mcpClients, mcpTools }
 }
@@ -202,20 +205,19 @@ export async function startMCPServer(
         if (typeof data === 'string') {
           content = [{ type: 'text', text: data }]
         } else if (Array.isArray(data)) {
-          content = data.map((block: any) => {
-            if (block.type === 'text') {
-              return { type: 'text', text: block.text || '' }
-            } else if (block.type === 'image' && block.source) {
-              return {
-                type: 'image',
-                data: block.source.data,
-                mimeType: block.source.media_type,
-              }
-            } else {
-              // eslint-disable-next-line custom-rules/no-top-level-side-effects, no-console
-              console.warn(`Unmapped content block type from tool ${name}: ${block.type || 'unknown'}`)
-              return { type: 'text', text: jsonStringify(block) }
+          content = data.flatMap((block: unknown) => {
+            // Boundary data — defensively skip primitives/null instead of crashing.
+            if (!block || typeof block !== 'object') return []
+            const b = block as { type?: unknown; text?: unknown; source?: { type?: unknown; media_type?: unknown; data?: unknown } }
+            if (b.type === 'text') {
+              return [{ type: 'text', text: String(b.text ?? '') } as CallToolResult['content'][number]]
             }
+            if (b.type === 'image' && b.source && typeof b.source.data === 'string' && typeof b.source.media_type === 'string') {
+              return [{ type: 'image', data: b.source.data, mimeType: b.source.media_type } as CallToolResult['content'][number]]
+            }
+            // eslint-disable-next-line custom-rules/no-top-level-side-effects, no-console
+            console.warn(`Unmapped content block type from tool ${name}: ${String(b.type ?? 'unknown')}`)
+            return [{ type: 'text', text: jsonStringify(block) } as CallToolResult['content'][number]]
           }) as CallToolResult['content']
         } else {
           content = [{ type: 'text', text: jsonStringify(data) }]
@@ -223,7 +225,7 @@ export async function startMCPServer(
 
         return {
           content,
-          isError: !!(finalResult as any).isError,
+          isError: !!(finalResult as { isError?: unknown }).isError,
         }
       } catch (error) {
         logError(error)
@@ -234,7 +236,7 @@ export async function startMCPServer(
             content: [
               {
                 type: 'text',
-                text: `Tool ${name} input is invalid:\n${error.errors.map(e => `- ${e.path.join('.')}: ${e.message}`).join('\n')}`,
+                text: formatMcpValidationError(name, error),
               },
             ],
           }
@@ -258,7 +260,7 @@ export async function startMCPServer(
   )
 
   async function runServer() {
-    const transport = new StdioServerTransport()
+    const transport = createMcpStdioServerTransport()
     await server.connect(transport)
   }
 

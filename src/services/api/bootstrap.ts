@@ -12,7 +12,6 @@ import {
   getVendor,
 } from '../../integrations/index.js'
 import {
-  getRouteDescriptor,
   resolveRouteCredentialValue,
 } from '../../integrations/routeMetadata.js'
 import { firstUsableCredential, hasInvalidCredentialPlaceholder } from './credentialPool.js'
@@ -21,14 +20,17 @@ import {
   getClaudeAIOAuthTokens,
   hasProfileScope,
 } from 'src/utils/auth.js'
-import { z } from 'zod'
+import { z } from 'zod/v4'
 import { getOauthConfig, OAUTH_BETA_HEADER } from '../../constants/oauth.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { withOAuth401Retry } from '../../utils/http.js'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { logError } from '../../utils/log.js'
-import { getAPIProvider } from '../../utils/model/providers.js'
+import {
+  getAPIProvider,
+  isFirstPartyAnthropicBaseUrl,
+} from '../../utils/model/providers.js'
 import { isEssentialTrafficOnly } from '../../utils/privacyLevel.js'
 import type { ModelOption } from '../../utils/model/modelOptions.js'
 import {
@@ -44,7 +46,7 @@ import {
 
 const bootstrapResponseSchema = lazySchema(() =>
   z.object({
-    client_data: z.record(z.unknown()).nullish(),
+    client_data: z.record(z.string(), z.unknown()).nullish(),
     additional_model_options: z
       .array(
         z
@@ -133,7 +135,7 @@ async function fetchBootstrapAPI(): Promise<BootstrapResponse | null> {
     return null
   }
 
-  if (getAPIProvider() !== 'firstParty') {
+  if (getAPIProvider() !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) {
     logForDebugging('[Bootstrap] Skipped: 3P provider')
     return null
   }
@@ -243,8 +245,13 @@ export async function fetchLocalOpenAIModelOptions(
     return null
   }
 
+  const processEnvSnapshot = { ...process.env }
   const { baseUrl } = resolveRequest()
-  const routeId = resolveDiscoveryRouteIdFromBaseUrl(baseUrl)
+  const routeId =
+    resolveDiscoveryRouteIdFromBaseUrl(baseUrl) ??
+    (processEnvSnapshot.OPENCLAUDE_PROVIDER_ROUTE_ID?.trim() === 'rapid-mlx'
+      ? 'rapid-mlx'
+      : null)
   const routeLabel =
     (routeId
       ? getGateway(routeId)?.label ?? getVendor(routeId)?.label
@@ -252,41 +259,38 @@ export async function fetchLocalOpenAIModelOptions(
   const routeCredential = resolveRouteCredentialValue({
     routeId: routeId ?? 'custom',
     baseUrl,
-    processEnv: process.env,
+    processEnv: processEnvSnapshot,
   })
   const apiKey = hasInvalidCredentialPlaceholder(routeCredential)
     ? undefined
     : firstUsableCredential(routeCredential)
 
-  // Routes whose catalog declares a public `/models` (discovery.requiresAuth:
-  // false) must not receive credentials on the background probe: drop the
-  // apiKey and any env-sourced custom headers, keeping only the route's own
-  // attribution headers.
-  const discoveryRequiresAuth =
-    !routeId ||
-    getRouteDescriptor(routeId)?.catalog?.discovery?.requiresAuth !== false
-  const discoveryApiKey = discoveryRequiresAuth ? apiKey : undefined
-  const discoveryHeaders = discoveryRequiresAuth
-    ? parseCustomHeadersEnv(process.env.ANTHROPIC_CUSTOM_HEADERS)
-    : undefined
+  const customHeaders = parseCustomHeadersEnv(
+    processEnvSnapshot.ANTHROPIC_CUSTOM_HEADERS,
+  )
   const fallbackHeaders = routeId
-    ? getRouteDiscoveryHeaders(routeId, { headers: discoveryHeaders })
-    : discoveryHeaders
+    ? getRouteDiscoveryHeaders(routeId, {
+        baseUrl,
+        headers: customHeaders,
+        processEnv: processEnvSnapshot,
+      })
+    : customHeaders
 
   const discoverModels = deps.discoverModelsForRoute ?? discoverModelsForRoute
   const listModels = deps.listOpenAICompatibleModels ?? listOpenAICompatibleModels
   const discovered = routeId
     ? await discoverModels(routeId, {
         baseUrl,
-        apiKey: discoveryApiKey,
-        headers: discoveryHeaders,
+        apiKey,
+        headers: customHeaders,
+        processEnv: processEnvSnapshot,
       })
     : null
   const models =
     getDiscoveredModelApiNames(discovered) ??
     (await listModels({
       baseUrl,
-      apiKey: discoveryApiKey,
+      apiKey,
       headers: fallbackHeaders,
     }))
 

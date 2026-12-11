@@ -1,11 +1,17 @@
+import { createAssistantMessage, createUserMessage } from './messages.js'
 import { describe, expect, it } from 'bun:test'
 import {
   roughTokenCountEstimationForMessage,
   roughTokenCountEstimationForMessages,
 } from '../services/tokenEstimation.js'
-import { getCurrentUsage, getUnreportedSessionUsage } from './tokens.js'
+import {
+  getCurrentUsage,
+  getUnreportedSessionUsage,
+  tokenCountWithEstimation,
+} from './tokens.js'
 import { IncrementalTokenCounter } from './incrementalTokenCounter.js'
 import type { AssistantMessage, Message } from '../types/message.js'
+import { createCompactBoundaryMessage } from './messages/systemFactories.js'
 
 interface FakeUsage {
   input_tokens: number
@@ -66,6 +72,58 @@ describe('tokens', () => {
     })
   })
 
+  it('does not report pre-compact usage before the next assistant response', () => {
+    const archived = assistantMessage({ input_tokens: 90000, output_tokens: 500 })
+    const boundary = createCompactBoundaryMessage('manual', 90500)
+    const summary = userMessage('Compacted conversation summary.')
+
+    expect(getCurrentUsage([archived, boundary, summary])).toBeNull()
+  })
+
+  it('estimates only the active context after compaction for all-zero usage', () => {
+    const archived = userMessage('Archived context. '.repeat(1000))
+    const boundary = createCompactBoundaryMessage('manual', 90000)
+    const summary = userMessage('Compacted conversation summary.')
+    const prompt = userMessage('Continue from the summary.')
+    const reply = assistantMessage({ input_tokens: 0, output_tokens: 0 })
+    const activeMessages = [boundary, summary, prompt, reply]
+
+    expect(getCurrentUsage([archived, ...activeMessages])).toEqual(
+      getCurrentUsage(activeMessages),
+    )
+    expect(getCurrentUsage(activeMessages)?.input_tokens).toBe(
+      roughTokenCountEstimationForMessages([summary, prompt]),
+    )
+  })
+
+  it('uses the latest compact boundary after repeated compaction', () => {
+    const firstBoundary = createCompactBoundaryMessage('manual', 90000)
+    const oldSummary = userMessage('Previous summary. '.repeat(1000))
+    const oldReply = assistantMessage({ input_tokens: 0, output_tokens: 0 }, 'Old reply.', 'old')
+    const latestBoundary = createCompactBoundaryMessage('auto', 50000)
+    const summary = userMessage('Latest summary.')
+    const reply = assistantMessage({ input_tokens: 0, output_tokens: 0 }, 'Latest reply.', 'latest')
+    const activeMessages = [latestBoundary, summary, reply]
+
+    expect(getCurrentUsage([firstBoundary, oldSummary, oldReply, ...activeMessages])).toEqual(
+      getCurrentUsage(activeMessages),
+    )
+  })
+
+  it('preserves reported usage after compaction', () => {
+    const archived = assistantMessage({ input_tokens: 90000, output_tokens: 500 }, 'Archived.', 'old')
+    const boundary = createCompactBoundaryMessage('manual', 90500)
+    const summary = userMessage('Summary.')
+    const reply = assistantMessage({ input_tokens: 800, output_tokens: 30, cache_read_input_tokens: 200 }, 'Fresh.', 'fresh')
+
+    expect(getCurrentUsage([archived, boundary, summary, reply])).toEqual({
+      input_tokens: 800,
+      output_tokens: 30,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 200,
+    })
+  })
+
   it('estimates current context when the latest provider usage is all zero', () => {
     const prompt = userMessage('Please summarize this repository structure.')
     const reply = assistantMessage(
@@ -120,6 +178,54 @@ describe('tokens', () => {
       cache_read_input_tokens: 0,
       is_estimated: true,
     })
+  })
+
+
+  it('excludes virtual inner tool messages from estimated current usage', () => {
+    const prompt = userMessage('Run the fixture tool.')
+    const reply = assistantMessage(
+      {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+      'Reduced script result.',
+    )
+    const virtualInner = {
+      ...createUserMessage({ content: 'inner payload '.repeat(2000) }),
+      isVirtual: true as const,
+    }
+
+    expect(getCurrentUsage([prompt, virtualInner, reply])).toEqual(
+      getCurrentUsage([prompt, reply]),
+    )
+  })
+
+  it('excludes virtual inner tool messages from tokenCountWithEstimation', () => {
+    const outerAssistant = assistantMessage(
+      { input_tokens: 100, output_tokens: 10 },
+      'outer REPL response',
+      'outer-response',
+    )
+    const outerResult = userMessage('REPL completed')
+    const virtualAssistant = createAssistantMessage({
+      content: 'inner assistant payload '.repeat(1000),
+      isVirtual: true,
+    })
+    const virtualResult = {
+      ...createUserMessage({ content: 'inner result payload '.repeat(1000) }),
+      isVirtual: true as const,
+    }
+
+    expect(
+      tokenCountWithEstimation([
+        outerAssistant,
+        virtualAssistant,
+        virtualResult,
+        outerResult,
+      ]),
+    ).toBe(tokenCountWithEstimation([outerAssistant, outerResult]))
   })
 
   it('estimates split assistant response siblings as output tokens', () => {
@@ -208,6 +314,63 @@ describe('tokens', () => {
         Math.max(1, roughTokenCountEstimationForMessage(secondAssistant)),
     })
   })
+
+  it('excludes virtual inner tool messages from unreported session usage', () => {
+    const prompt = userMessage('Run the fixture tool and summarize.')
+    const reply = assistantMessage(
+      {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+      'Reduced script result.',
+      'msg_unreported',
+    )
+    const virtualInner = {
+      ...createUserMessage({ content: 'inner payload '.repeat(2000) }),
+      isVirtual: true as const,
+    }
+    const virtualAssistant = {
+      ...createAssistantMessage({
+        content: 'inner assistant payload '.repeat(2000),
+      }),
+      isVirtual: true as const,
+    }
+
+    const withoutVirtual = getUnreportedSessionUsage([prompt, reply])
+    expect(withoutVirtual).not.toBeNull()
+    expect(withoutVirtual!.input_tokens).toBeGreaterThan(0)
+    expect(withoutVirtual!.output_tokens).toBeGreaterThan(0)
+
+    expect(
+      getUnreportedSessionUsage([prompt, virtualInner, virtualAssistant, reply]),
+    ).toEqual(withoutVirtual)
+  })
+
+  it('still counts real non-virtual messages in unreported session usage', () => {
+    const prompt = userMessage('Run the fixture tool and summarize.')
+    const realToolResult = userMessage('real tool result payload '.repeat(500))
+    const reply = assistantMessage(
+      {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+      },
+      'Reduced script result.',
+      'msg_unreported_real',
+    )
+
+    const withRealResult = getUnreportedSessionUsage([prompt, realToolResult, reply])
+    const withoutRealResult = getUnreportedSessionUsage([prompt, reply])
+
+    expect(withRealResult).not.toBeNull()
+    expect(withoutRealResult).not.toBeNull()
+    expect(withRealResult!.input_tokens).toBeGreaterThan(
+      withoutRealResult!.input_tokens,
+    )
+  })
 })
 
 describe('IncrementalTokenCounter', () => {
@@ -215,7 +378,7 @@ describe('IncrementalTokenCounter', () => {
     const counter = new IncrementalTokenCounter()
     
     counter.getCount([
-      { type: 'user', message: { content: 'hello' } } as any,
+      createUserMessage({ content: 'hello' }),
     ])
     
     expect(counter.cachedCount).toBeGreaterThan(0)
@@ -225,12 +388,12 @@ describe('IncrementalTokenCounter', () => {
     const counter = new IncrementalTokenCounter()
     
     const count1 = counter.getCount([
-      { type: 'user', message: { content: 'hello' } } as any,
+      createUserMessage({ content: 'hello' }),
     ])
     
     const count2 = counter.getCount([
-      { type: 'user', message: { content: 'hello' } } as any,
-      { type: 'user', message: { content: 'world' } } as any,
+      createUserMessage({ content: 'hello' }),
+      createUserMessage({ content: 'world' }),
     ])
     
     expect(count2).toBeGreaterThan(count1)
@@ -239,7 +402,7 @@ describe('IncrementalTokenCounter', () => {
   it('resets correctly', () => {
     const counter = new IncrementalTokenCounter()
     
-    counter.getCount([{ type: 'user', message: { content: 'hello' } } as any])
+    counter.getCount([createUserMessage({ content: 'hello' })])
     counter.reset()
     
     expect(counter.cachedCount).toBe(0)

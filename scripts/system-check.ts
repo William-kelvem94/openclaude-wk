@@ -1,7 +1,9 @@
 // @ts-nocheck
+// Mirror legacy CLAUDE_* env names before diagnostics read process.env.
+import '../src/utils/envRebrandBootstrap.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { captureSync } from './subprocess.ts'
 import {
   resolveCodexApiCredentials,
   resolveProviderRequest,
@@ -36,6 +38,25 @@ import {
   DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP,
   getMaxActiveMessagesHardCap,
 } from '../src/utils/maxActiveMessages.js'
+import {
+  isValidMaxMessagesCompactionThreshold,
+  normalizeMaxMessagesCompactionThreshold,
+} from '../src/utils/config.js'
+import {
+  getAvailableProviders,
+  getProviderChain,
+  getProviderMode,
+  type ProviderMode,
+} from '../src/tools/WebSearchTool/providers/index.js'
+import {
+  getUsableOllamaApiKey,
+  getUsableOllamaBaseUrlEnvValue,
+  isOllamaWebSearchBaseUrl,
+} from '../src/tools/WebSearchTool/providers/ollama.js'
+import { getWebSearchTimeoutMs } from '../src/tools/WebSearchTool/providers/timeout.js'
+import { isFirecrawlCloudApiUrl } from '../src/tools/firecrawl/client.js'
+import { getAPIProvider } from '../src/utils/model/providers.js'
+import { getMainLoopModel } from '../src/utils/model/model.js'
 
 type CheckResult = {
   ok: boolean
@@ -110,28 +131,48 @@ export function buildMemoryGuardChecks(
     input.autoCompactEnabled && !disableCompact && !disableAutoCompact
   const hardCapOverride = env.OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP
   const hardCap = getMaxActiveMessagesHardCap(env)
-  const configuredLimit =
-    input.maxMessagesCompactionThreshold &&
-    input.maxMessagesCompactionThreshold !== 'off'
-      ? input.maxMessagesCompactionThreshold
-      : undefined
   const legacyLimit = parsePositiveInteger(env.OPENCLAUDE_MAX_ACTIVE_MESSAGES)
+  const configuredLimit =
+    ((input.maxMessagesCompactionThreshold === undefined ||
+      input.maxMessagesCompactionThreshold === 'off') &&
+      legacyLimit > 0)
+      ? legacyLimit
+      : normalizeMaxMessagesCompactionThreshold(
+          input.maxMessagesCompactionThreshold,
+        )
+  const hasExplicitMessageCountGuard =
+    input.maxMessagesCompactionThreshold !== undefined &&
+    isValidMaxMessagesCompactionThreshold(
+      input.maxMessagesCompactionThreshold,
+    ) &&
+    input.maxMessagesCompactionThreshold !== 'off'
+  const hasLegacyMessageCountGuard =
+    (input.maxMessagesCompactionThreshold === undefined ||
+      input.maxMessagesCompactionThreshold === 'off') &&
+    legacyLimit > 0
   const memoryBudget = parsePositiveInteger(env.OPENCLAUDE_MAX_MEMORY_MB) || 1536
+  const hasIndependentMessageCountGuard =
+    configuredLimit !== 'off' &&
+    (hasExplicitMessageCountGuard || hasLegacyMessageCountGuard)
+  const autoCompactDisabledReason =
+    [
+      input.autoCompactEnabled ? undefined : 'settings disabled',
+      disableCompact ? 'DISABLE_COMPACT is set' : undefined,
+      disableAutoCompact ? 'DISABLE_AUTO_COMPACT is set' : undefined,
+    ].filter(Boolean).join('; ') || 'Disabled by configuration.'
 
   results.push(
     autoCompactAvailable
       ? pass(
           'Auto-compact guard',
-          `Enabled; message-count threshold ${configuredLimit ?? (legacyLimit > 0 ? legacyLimit : 'off')}; hard cap ${hardCap === 0 ? 'disabled' : hardCap}.`,
+          `Enabled; message-count threshold ${configuredLimit}; hard cap ${hardCap === 0 ? 'disabled' : hardCap}.`,
         )
       : fail(
           'Auto-compact guard',
-          [
-            input.autoCompactEnabled ? undefined : 'settings disabled',
-            disableCompact ? 'DISABLE_COMPACT is set' : undefined,
-            disableAutoCompact ? 'DISABLE_AUTO_COMPACT is set' : undefined,
-          ].filter(Boolean).join('; ') ||
-            'Disabled by configuration.',
+          autoCompactDisabledReason +
+            (hasIndependentMessageCountGuard
+              ? `; message-count threshold ${configuredLimit} remains active.`
+              : ''),
         ),
   )
 
@@ -155,6 +196,520 @@ export function buildMemoryGuardChecks(
   )
 
   return results
+}
+
+const WEB_SEARCH_API_PROVIDER_NAMES = new Set([
+  'ollama',
+  'firecrawl',
+  'tavily',
+  'exa',
+  'you',
+  'jina',
+  'brave',
+  'bing',
+  'mojeek',
+  'linkup',
+])
+
+const WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT =
+  'OLLAMA_BASE_URL, OLLAMA_API_KEY, FIRECRAWL_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, JINA_API_KEY, BRAVE_API_KEY, BING_API_KEY, MOJEEK_API_KEY, or LINKUP_API_KEY'
+
+const WEB_SEARCH_PROVIDER_ENV_VARS: Record<
+  Exclude<ProviderMode, 'auto' | 'native'>,
+  string[]
+> = {
+  custom: ['WEB_SEARCH_API', 'WEB_PROVIDER', 'WEB_URL_TEMPLATE'],
+  ollama: ['OLLAMA_BASE_URL', 'OLLAMA_API_KEY'],
+  firecrawl: ['FIRECRAWL_API_KEY', 'FIRECRAWL_API_URL'],
+  ddg: [],
+  tavily: ['TAVILY_API_KEY'],
+  exa: ['EXA_API_KEY'],
+  you: ['YOU_API_KEY'],
+  jina: ['JINA_API_KEY'],
+  brave: ['BRAVE_API_KEY'],
+  bing: ['BING_API_KEY'],
+  mojeek: ['MOJEEK_API_KEY'],
+  linkup: ['LINKUP_API_KEY'],
+}
+
+const WEB_SEARCH_CUSTOM_PRESET_REQUIRED_ENV_VARS: Record<string, string[]> = {
+  google: ['WEB_KEY', 'GOOGLE_CSE_ID'],
+  brave: ['WEB_KEY'],
+  serpapi: ['WEB_KEY'],
+  searxng: [],
+}
+
+function formatEnvVarList(envVars: string[]): string {
+  if (envVars.length <= 1) return envVars[0] ?? ''
+  if (envVars.length === 2) return `${envVars[0]} or ${envVars[1]}`
+  return `${envVars.slice(0, -1).join(', ')}, or ${envVars[envVars.length - 1]}`
+}
+
+function formatAndList(values: string[]): string {
+  if (values.length <= 1) return values[0] ?? ''
+  if (values.length === 2) return `${values[0]} and ${values[1]}`
+  return `${values.slice(0, -1).join(', ')}, and ${values[values.length - 1]}`
+}
+
+function formatDuckDuckGoReliabilityDetail(providerMode: string): string {
+  return `${providerMode}; DuckDuckGo selected. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT} for reliable search.`
+}
+
+function vertexModelSupportsNativeWebSearch(model: string): boolean {
+  return (
+    model.includes('claude-opus-4') ||
+    model.includes('claude-sonnet-4') ||
+    model.includes('claude-haiku-4')
+  )
+}
+
+function isCodexResponsesWebSearchEnabledForDoctor(): boolean {
+  const request = resolveProviderRequest({
+    model: getMainLoopModel(),
+    baseUrl: process.env.OPENAI_BASE_URL,
+  })
+  return request.transport === 'codex_responses'
+}
+
+function buildNativeWebSearchCheck(): CheckResult {
+  const provider = getAPIProvider()
+
+  if (provider === 'openai' && isCodexResponsesWebSearchEnabledForDoctor()) {
+    return pass(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=native selected; Codex responses provider supports web search.',
+    )
+  }
+
+  if (provider === 'firstParty' || provider === 'foundry') {
+    return pass(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=native selected; ${provider} provider supports native web search.`,
+    )
+  }
+
+  if (provider === 'vertex') {
+    const model = getMainLoopModel()
+    if (vertexModelSupportsNativeWebSearch(model)) {
+      return pass(
+        'Web search backend',
+        `WEB_SEARCH_PROVIDER=native selected; vertex provider supports native web search for ${safeDisplayValue(model, 'the active model')}.`,
+      )
+    }
+    return fail(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=native selected, but vertex model ${safeDisplayValue(model, 'the active model')} does not support native web search. Use a Claude 4 Vertex model or configure ${WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT}.`,
+    )
+  }
+
+  return fail(
+    'Web search backend',
+    `WEB_SEARCH_PROVIDER=native selected, but ${provider} provider does not support native web search. Configure ${WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT}, or switch to an Anthropic, Vertex, Foundry, or Codex responses provider.`,
+  )
+}
+
+function buildAutoNativeWebSearchCheck(): CheckResult | undefined {
+  const provider = getAPIProvider()
+
+  if (provider === 'openai' && isCodexResponsesWebSearchEnabledForDoctor()) {
+    return pass(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=auto; Codex responses web search will be used before adapter providers.',
+    )
+  }
+
+  if (provider === 'firstParty' || provider === 'foundry') {
+    return pass(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=auto; ${provider} native web search will be used before adapter providers.`,
+    )
+  }
+
+  if (provider === 'vertex') {
+    const model = getMainLoopModel()
+    if (vertexModelSupportsNativeWebSearch(model)) {
+      return pass(
+        'Web search backend',
+        `WEB_SEARCH_PROVIDER=auto; vertex native web search will be used before adapter providers for ${safeDisplayValue(model, 'the active model')}.`,
+      )
+    }
+    return fail(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=auto selected, but vertex model ${safeDisplayValue(model, 'the active model')} does not support native web search and runtime will not use adapter providers in auto mode. Use a Claude 4 Vertex model or set an explicit WEB_SEARCH_PROVIDER adapter mode with ${WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT}.`,
+    )
+  }
+
+  return undefined
+}
+
+function getConfiguredWebSearchApiProviderNames(): string[] {
+  return getAvailableProviders()
+    .map(provider => provider.name)
+    .filter(providerName => WEB_SEARCH_API_PROVIDER_NAMES.has(providerName))
+    .filter(isWebSearchApiProviderConfiguredForDoctor)
+}
+
+function appendConfiguredWebSearchApiProviderDetail(result: CheckResult): CheckResult {
+  const configuredProviders = getConfiguredWebSearchApiProviderNames()
+  if (configuredProviders.length === 0) return result
+
+  const providerDetail = `Configured API-backed providers: ${configuredProviders.join(', ')}.`
+  return {
+    ...result,
+    detail: result.detail ? `${result.detail} ${providerDetail}` : providerDetail,
+  }
+}
+
+function hasFirecrawlRunnableConfig(): boolean {
+  return Boolean(process.env.FIRECRAWL_API_KEY) ||
+    Boolean(process.env.FIRECRAWL_API_URL && !isFirecrawlCloudApiUrl(process.env.FIRECRAWL_API_URL))
+}
+
+function buildFirecrawlWebSearchCheck(): CheckResult {
+  const apiKey = process.env.FIRECRAWL_API_KEY
+  const apiUrl = process.env.FIRECRAWL_API_URL
+
+  if (!apiKey && isFirecrawlCloudApiUrl(apiUrl)) {
+    return fail(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=firecrawl but FIRECRAWL_API_KEY is missing for the Firecrawl cloud API.',
+    )
+  }
+
+  if (apiKey) {
+    return pass(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=firecrawl; FIRECRAWL_API_KEY configured.',
+    )
+  }
+
+  if (apiUrl) {
+    return pass(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=firecrawl; FIRECRAWL_API_URL configured.',
+    )
+  }
+
+  return fail(
+    'Web search backend',
+    'WEB_SEARCH_PROVIDER=firecrawl but FIRECRAWL_API_KEY is missing.',
+  )
+}
+
+function isInvalidOllamaBaseUrl(value: string | undefined): boolean {
+  const trimmed = value?.trim()
+  if (!trimmed) return false
+
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol !== 'http:' && parsed.protocol !== 'https:'
+  } catch {
+    return true
+  }
+}
+
+type OllamaLocalConfig =
+  | { status: 'absent' }
+  | {
+      status: 'configured' | 'invalid'
+      source: 'explicit' | 'active'
+    }
+
+function getOllamaLocalConfig(): OllamaLocalConfig {
+  const explicitBaseUrl = getUsableOllamaBaseUrlEnvValue(
+    process.env.OLLAMA_BASE_URL,
+  )
+  if (explicitBaseUrl) {
+    return {
+      status: isInvalidOllamaBaseUrl(explicitBaseUrl)
+        ? 'invalid'
+        : 'configured',
+      source: 'explicit',
+    }
+  }
+
+  if (!isTruthy(process.env.OPENCLAUDE_USE_OPENAI)) {
+    return { status: 'absent' }
+  }
+
+  const activeBaseUrl =
+    getUsableOllamaBaseUrlEnvValue(process.env.OPENAI_BASE_URL) ??
+    getUsableOllamaBaseUrlEnvValue(process.env.OPENAI_API_BASE)
+  if (!activeBaseUrl) return { status: 'absent' }
+
+  const markedOllamaRoute =
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID?.trim().toLowerCase() === 'ollama'
+  if (!markedOllamaRoute && !isOllamaWebSearchBaseUrl(activeBaseUrl)) {
+    return { status: 'absent' }
+  }
+
+  return {
+    status: isInvalidOllamaBaseUrl(activeBaseUrl) ? 'invalid' : 'configured',
+    source: 'active',
+  }
+}
+
+function buildOllamaWebSearchCheck(providerConfigured: boolean): CheckResult {
+  const ollamaApiKey = getUsableOllamaApiKey(process.env.OLLAMA_API_KEY)
+  const localConfig = getOllamaLocalConfig()
+  if (localConfig.status === 'invalid') {
+    const configLabel =
+      localConfig.source === 'explicit'
+        ? 'OLLAMA_BASE_URL'
+        : 'active Ollama provider endpoint'
+    if (ollamaApiKey) {
+      return pass(
+        'Web search backend',
+        `WEB_SEARCH_PROVIDER=ollama; OLLAMA_API_KEY configured; ${configLabel} is invalid and local search will be skipped.`,
+      )
+    }
+    return fail(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=ollama but ${configLabel} is not a valid HTTP(S) URL.`,
+    )
+  }
+
+  if (!providerConfigured) {
+    return fail(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=ollama but an active Ollama provider, OLLAMA_BASE_URL, or OLLAMA_API_KEY is missing.',
+    )
+  }
+
+  const configured: string[] = []
+  if (localConfig.status === 'configured') {
+    configured.push(
+      localConfig.source === 'explicit'
+        ? 'OLLAMA_BASE_URL'
+        : 'active Ollama provider endpoint',
+    )
+  }
+  if (ollamaApiKey) configured.push('OLLAMA_API_KEY')
+
+  return pass(
+    'Web search backend',
+    `WEB_SEARCH_PROVIDER=ollama; ${formatAndList(configured)} configured.`,
+  )
+}
+
+function getAutoOllamaConfigDetail(): string | undefined {
+  const localConfig = getOllamaLocalConfig()
+  if (localConfig.status !== 'invalid') return undefined
+
+  const configLabel =
+    localConfig.source === 'explicit'
+      ? 'OLLAMA_BASE_URL'
+      : 'Active Ollama provider endpoint'
+
+  if (getUsableOllamaApiKey(process.env.OLLAMA_API_KEY)) {
+    return `${configLabel} is invalid; runtime will skip local Ollama search and use the hosted Ollama API.`
+  }
+
+  return `${configLabel} is invalid; runtime will skip ollama and fall through to the next provider in auto mode.`
+}
+
+function appendAutoOllamaConfigDetail(result: CheckResult): CheckResult {
+  const ollamaDetail = getAutoOllamaConfigDetail()
+  if (!ollamaDetail) return result
+
+  return {
+    ...result,
+    detail: result.detail ? `${result.detail} ${ollamaDetail}` : ollamaDetail,
+  }
+}
+
+function getAutoFirecrawlMissingCredentialDetail(): string | undefined {
+  const firecrawlSelectedByAutoChain = getAvailableProviders()
+    .some(provider => provider.name === 'firecrawl')
+  if (!firecrawlSelectedByAutoChain || hasFirecrawlRunnableConfig()) return undefined
+
+  return 'FIRECRAWL_API_URL points to the Firecrawl cloud API but FIRECRAWL_API_KEY is missing; runtime will try firecrawl first and then fall through to the next provider in auto mode.'
+}
+
+function appendAutoFirecrawlMissingCredentialDetail(result: CheckResult): CheckResult {
+  const firecrawlDetail = getAutoFirecrawlMissingCredentialDetail()
+  if (!firecrawlDetail) return result
+
+  return {
+    ...result,
+    detail: result.detail ? `${result.detail} ${firecrawlDetail}` : firecrawlDetail,
+  }
+}
+
+function isWebSearchApiProviderConfiguredForDoctor(providerName: string): boolean {
+  return providerName !== 'firecrawl' || hasFirecrawlRunnableConfig()
+}
+
+function buildCustomWebSearchCheck(providerConfigured: boolean): CheckResult {
+  const providerPreset = process.env.WEB_PROVIDER
+  const trimmedProviderPreset = providerPreset?.trim()
+  const customUrlEnv = process.env.WEB_URL_TEMPLATE
+    ? 'WEB_URL_TEMPLATE'
+    : process.env.WEB_SEARCH_API
+      ? 'WEB_SEARCH_API'
+      : undefined
+
+  if (!providerConfigured) {
+    return fail(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=custom but WEB_SEARCH_API, WEB_PROVIDER, or WEB_URL_TEMPLATE is missing.',
+    )
+  }
+
+  if (!providerPreset) {
+    return pass(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=custom; ${customUrlEnv ?? formatEnvVarList(WEB_SEARCH_PROVIDER_ENV_VARS.custom)} configured.`,
+    )
+  }
+
+  const requiredEnvVars = WEB_SEARCH_CUSTOM_PRESET_REQUIRED_ENV_VARS[providerPreset]
+  if (!requiredEnvVars) {
+    if (!customUrlEnv) {
+      if (
+        trimmedProviderPreset &&
+        trimmedProviderPreset !== providerPreset &&
+        WEB_SEARCH_CUSTOM_PRESET_REQUIRED_ENV_VARS[trimmedProviderPreset]
+      ) {
+        return fail(
+          'Web search backend',
+          `WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=${trimmedProviderPreset} but the raw WEB_PROVIDER value has surrounding whitespace and does not match a runtime custom preset. Remove the whitespace or configure WEB_SEARCH_API or WEB_URL_TEMPLATE.`,
+        )
+      }
+
+      return fail(
+        'Web search backend',
+        `WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=${providerPreset} but WEB_SEARCH_API or WEB_URL_TEMPLATE is missing for an unknown custom preset.`,
+      )
+    }
+    return pass(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=custom; WEB_PROVIDER and ${customUrlEnv} configured.`,
+    )
+  }
+
+  if (providerPreset === 'searxng' && !customUrlEnv) {
+    return fail(
+      'Web search backend',
+      'WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=searxng but WEB_SEARCH_API or WEB_URL_TEMPLATE is missing for the SearXNG endpoint.',
+    )
+  }
+
+  const missingEnvVars = requiredEnvVars.filter(envVar => !process.env[envVar])
+  if (missingEnvVars.length > 0) {
+    return fail(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=${providerPreset} but ${formatAndList(missingEnvVars)} ${missingEnvVars.length === 1 ? 'is' : 'are'} missing.`,
+    )
+  }
+
+  return pass(
+    'Web search backend',
+    `WEB_SEARCH_PROVIDER=custom; ${formatAndList(['WEB_PROVIDER', ...requiredEnvVars])} configured.`,
+  )
+}
+
+function formatWebSearchTimeoutSeconds(): string {
+  return String(getWebSearchTimeoutMs() / 1000)
+}
+
+function appendWebSearchTimeoutDetail(result: CheckResult): CheckResult {
+  const timeoutDetail = `Built-in provider timeout: ${formatWebSearchTimeoutSeconds()}s.`
+  return {
+    ...result,
+    detail: result.detail ? `${result.detail} ${timeoutDetail}` : timeoutDetail,
+  }
+}
+
+function appendWebSearchTimeoutDetails(results: CheckResult[]): CheckResult[] {
+  return results.map(appendWebSearchTimeoutDetail)
+}
+
+function buildWebSearchEnvChecks(): CheckResult[] {
+  const mode = getProviderMode()
+
+  if (mode === 'native') {
+    return [appendConfiguredWebSearchApiProviderDetail(buildNativeWebSearchCheck())]
+  }
+
+  if (mode === 'auto') {
+    const nativeCheck = buildAutoNativeWebSearchCheck()
+    if (nativeCheck) {
+      return [appendConfiguredWebSearchApiProviderDetail(nativeCheck)]
+    }
+
+    const configuredProviders = getConfiguredWebSearchApiProviderNames()
+
+    if (configuredProviders.length > 0) {
+      return appendWebSearchTimeoutDetails([
+        appendAutoFirecrawlMissingCredentialDetail(
+          appendAutoOllamaConfigDetail(
+            pass(
+              'Web search backend',
+              `WEB_SEARCH_PROVIDER=auto; configured providers: ${configuredProviders.join(', ')}; fallback includes duckduckgo.`,
+            ),
+          ),
+        ),
+      ])
+    }
+
+    return appendWebSearchTimeoutDetails([
+      appendAutoFirecrawlMissingCredentialDetail(
+        appendAutoOllamaConfigDetail(
+          pass(
+            'Web search backend',
+            `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${WEB_SEARCH_RELIABLE_BACKEND_ENV_HINT} for reliable search.`,
+          ),
+        ),
+      ),
+    ])
+  }
+
+  if (mode === 'ddg') {
+    return appendWebSearchTimeoutDetails([
+      pass(
+        'Web search backend',
+        formatDuckDuckGoReliabilityDetail('WEB_SEARCH_PROVIDER=ddg'),
+      ),
+    ])
+  }
+
+  const provider = getProviderChain(mode)[0]
+  const envVars = WEB_SEARCH_PROVIDER_ENV_VARS[mode] ?? []
+  const envVarLabel = formatEnvVarList(envVars)
+  const providerConfigured = Boolean(provider?.isConfigured())
+
+  if (mode === 'firecrawl') {
+    return appendWebSearchTimeoutDetails([buildFirecrawlWebSearchCheck()])
+  }
+
+  if (mode === 'ollama') {
+    return appendWebSearchTimeoutDetails([buildOllamaWebSearchCheck(providerConfigured)])
+  }
+
+  if (mode === 'custom') {
+    return [buildCustomWebSearchCheck(providerConfigured)]
+  }
+
+  if (!providerConfigured) {
+    return appendWebSearchTimeoutDetails([
+      fail(
+        'Web search backend',
+        `WEB_SEARCH_PROVIDER=${mode} but ${envVarLabel} is missing.`,
+      ),
+    ])
+  }
+
+  return appendWebSearchTimeoutDetails([
+    pass(
+      'Web search backend',
+      `WEB_SEARCH_PROVIDER=${mode}; ${envVarLabel} configured.`,
+    ),
+  ])
+}
+
+export function checkWebSearchEnv(): CheckResult[] {
+  return buildWebSearchEnvChecks()
 }
 
 function parseOptions(argv: string[]): CliOptions {
@@ -213,11 +768,9 @@ export function formatReachabilityFailureDetail(
 }
 
 export function readNodeExecutableVersion(
-  spawn = spawnSync,
+  spawn = captureSync,
 ): NodeExecutableVersionProbe {
-  const result = spawn('node', ['--version'], {
-    encoding: 'utf8',
-  })
+  const result = spawn('node', ['--version'])
 
   if (result.error) {
     return {
@@ -428,13 +981,13 @@ function hasPlaceholderCredential(value: string | undefined): boolean {
 }
 
 function currentBaseUrl(): string {
-  if (isTruthy(process.env.CLAUDE_CODE_USE_GEMINI)) {
+  if (isTruthy(process.env.OPENCLAUDE_USE_GEMINI)) {
     return process.env.GEMINI_BASE_URL ?? GEMINI_DEFAULT_BASE_URL
   }
-  if (isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)) {
+  if (isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)) {
     return process.env.MISTRAL_BASE_URL ?? MISTRAL_DEFAULT_BASE_URL
   }
-  if (isTruthy(process.env.CLAUDE_CODE_USE_GITHUB)) {
+  if (isTruthy(process.env.OPENCLAUDE_USE_GITHUB)) {
     return process.env.OPENAI_BASE_URL ?? GITHUB_COPILOT_BASE
   }
   return process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1'
@@ -519,10 +1072,10 @@ function checkGithubEnv(): CheckResult[] {
 
 export function checkOpenAIEnv(): CheckResult[] {
   const results: CheckResult[] = []
-  const useGemini = isTruthy(process.env.CLAUDE_CODE_USE_GEMINI)
-  const useGithub = isTruthy(process.env.CLAUDE_CODE_USE_GITHUB)
-  const useMistral = isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)
-  const useOpenAI = isTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
+  const useGemini = isTruthy(process.env.OPENCLAUDE_USE_GEMINI)
+  const useGithub = isTruthy(process.env.OPENCLAUDE_USE_GITHUB)
+  const useMistral = isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)
+  const useOpenAI = isTruthy(process.env.OPENCLAUDE_USE_OPENAI)
 
   if (useGemini) {
     return checkGeminiEnv()
@@ -537,7 +1090,7 @@ export function checkOpenAIEnv(): CheckResult[] {
   }
 
   if (!useOpenAI) {
-    results.push(pass('Provider mode', 'Anthropic login flow enabled (CLAUDE_CODE_USE_OPENAI is off).'))
+    results.push(pass('Provider mode', 'Anthropic login flow enabled (OPENCLAUDE_USE_OPENAI is off).'))
     return results
   }
 
@@ -628,10 +1181,10 @@ export function checkOpenAIEnv(): CheckResult[] {
 }
 
 async function checkBaseUrlReachability(): Promise<CheckResult> {
-  const useGemini = isTruthy(process.env.CLAUDE_CODE_USE_GEMINI)
-  const useOpenAI = isTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
-  const useGithub = isTruthy(process.env.CLAUDE_CODE_USE_GITHUB)
-  const useMistral = isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)
+  const useGemini = isTruthy(process.env.OPENCLAUDE_USE_GEMINI)
+  const useOpenAI = isTruthy(process.env.OPENCLAUDE_USE_OPENAI)
+  const useGithub = isTruthy(process.env.OPENCLAUDE_USE_GITHUB)
+  const useMistral = isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)
 
   if (!useGemini && !useOpenAI && !useGithub && !useMistral) {
     return pass('Provider reachability', 'Skipped (OpenAI-compatible mode disabled).')
@@ -737,10 +1290,10 @@ async function checkBaseUrlReachability(): Promise<CheckResult> {
 }
 
 async function checkProviderGenerationReadiness(): Promise<CheckResult> {
-  const useGemini = isTruthy(process.env.CLAUDE_CODE_USE_GEMINI)
-  const useOpenAI = isTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
-  const useGithub = isTruthy(process.env.CLAUDE_CODE_USE_GITHUB)
-  const useMistral = isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)
+  const useGemini = isTruthy(process.env.OPENCLAUDE_USE_GEMINI)
+  const useOpenAI = isTruthy(process.env.OPENCLAUDE_USE_OPENAI)
+  const useGithub = isTruthy(process.env.OPENCLAUDE_USE_GITHUB)
+  const useMistral = isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)
 
   if (!useGemini && !useOpenAI && !useGithub && !useMistral) {
     return pass('Provider generation readiness', 'Skipped (OpenAI-compatible mode disabled).')
@@ -833,10 +1386,10 @@ function isAtomicChatUrl(baseUrl: string): boolean {
 
 function checkOllamaProcessorMode(): CheckResult {
   if (
-    !isTruthy(process.env.CLAUDE_CODE_USE_OPENAI) ||
-    isTruthy(process.env.CLAUDE_CODE_USE_GEMINI) ||
-    isTruthy(process.env.CLAUDE_CODE_USE_GITHUB) ||
-    isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)
+    !isTruthy(process.env.OPENCLAUDE_USE_OPENAI) ||
+    isTruthy(process.env.OPENCLAUDE_USE_GEMINI) ||
+    isTruthy(process.env.OPENCLAUDE_USE_GITHUB) ||
+    isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)
   ) {
     return pass('Ollama processor mode', 'Skipped (OpenAI-compatible mode disabled).')
   }
@@ -850,11 +1403,10 @@ function checkOllamaProcessorMode(): CheckResult {
     return pass('Ollama processor mode', 'Skipped (Atomic Chat local provider detected, not Ollama).')
   }
 
-  const result = spawnSync('ollama', ['ps'], {
-    cwd: process.cwd(),
-    encoding: 'utf8',
-    shell: true,
-  })
+  // Keep the existing shell lookup, including command wrappers on Windows.
+  const result = process.platform === 'win32'
+    ? captureSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'ollama ps'], { cwd: process.cwd() })
+    : captureSync('/bin/sh', ['-c', 'ollama ps'], { cwd: process.cwd() })
 
   if (result.status !== 0) {
     const detail = (result.stderr || result.stdout || 'Unable to run ollama ps').trim()
@@ -880,28 +1432,28 @@ function checkOllamaProcessorMode(): CheckResult {
 }
 
 export function serializeSafeEnvSummary(): Record<string, string | boolean> {
-  if (isTruthy(process.env.CLAUDE_CODE_USE_GEMINI)) {
+  if (isTruthy(process.env.OPENCLAUDE_USE_GEMINI)) {
     return {
-      CLAUDE_CODE_USE_GEMINI: true,
+      OPENCLAUDE_USE_GEMINI: true,
       GEMINI_MODEL: safeDisplayValue(process.env.GEMINI_MODEL, `(unset, default: ${DEFAULT_GEMINI_MODEL})`),
       GEMINI_BASE_URL: safeBaseUrlDisplay(process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com/v1beta/openai', ''),
       GEMINI_API_KEY_SET: Boolean(process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY),
     }
   }
-  if (isTruthy(process.env.CLAUDE_CODE_USE_MISTRAL)) {
+  if (isTruthy(process.env.OPENCLAUDE_USE_MISTRAL)) {
     return {
-      CLAUDE_CODE_USE_MISTRAL: true,
+      OPENCLAUDE_USE_MISTRAL: true,
       MISTRAL_MODEL: safeDisplayValue(process.env.MISTRAL_MODEL, '(unset, default: devstral-latest)'),
       MISTRAL_BASE_URL: safeBaseUrlDisplay(process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai/v1', ''),
       MISTRAL_API_KEY_SET: Boolean(process.env.MISTRAL_API_KEY),
     }
   }
   if (
-    isTruthy(process.env.CLAUDE_CODE_USE_GITHUB) &&
-    !isTruthy(process.env.CLAUDE_CODE_USE_OPENAI)
+    isTruthy(process.env.OPENCLAUDE_USE_GITHUB) &&
+    !isTruthy(process.env.OPENCLAUDE_USE_OPENAI)
   ) {
     return {
-      CLAUDE_CODE_USE_GITHUB: true,
+      OPENCLAUDE_USE_GITHUB: true,
       OPENAI_MODEL:
         safeDisplayValue(
           process.env.OPENAI_MODEL,
@@ -920,7 +1472,7 @@ export function serializeSafeEnvSummary(): Record<string, string | boolean> {
   })
   const credentialContext = getOpenAICompatibleCredentialContext(request.baseUrl)
   return {
-    CLAUDE_CODE_USE_OPENAI: isTruthy(process.env.CLAUDE_CODE_USE_OPENAI),
+    OPENCLAUDE_USE_OPENAI: isTruthy(process.env.OPENCLAUDE_USE_OPENAI),
     OPENAI_MODEL: safeDisplayValue(process.env.OPENAI_MODEL, '(unset)'),
     OPENAI_BASE_URL: safeBaseUrlDisplay(request.baseUrl, ''),
     OPENAI_API_KEY_SET: Boolean(process.env.OPENAI_API_KEY),
@@ -1003,6 +1555,7 @@ async function main(): Promise<void> {
         globalConfig.maxMessagesCompactionThreshold,
     }),
   )
+  results.push(...checkWebSearchEnv())
   results.push(...checkOpenAIEnv())
   results.push(await checkBaseUrlReachability())
   results.push(await checkProviderGenerationReadiness())

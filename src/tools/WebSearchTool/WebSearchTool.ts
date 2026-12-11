@@ -3,7 +3,7 @@ import type {
   BetaWebSearchTool20250305,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { PRODUCT_DISPLAY_NAME } from 'src/constants/product.js'
-import { getAPIProvider } from 'src/utils/model/providers.js'
+import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from 'src/utils/model/providers.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 
 import { z } from 'zod/v4'
@@ -120,9 +120,9 @@ function formatProviderOutput(po: ProviderOutput, query: string): Output {
 function buildEmptyAdapterResultHint(provider: string, providerName: string): string {
   return (
     `No results from "${providerName}" search backend for provider "${provider}". ` +
-    `The default DuckDuckGo backend is rate-limited from many networks (datacenter IPs, VPNs, repeated requests) and returns 0 results when blocked. ` +
-    `For reliable web search on this provider, set one of: ` +
-    `FIRECRAWL_API_KEY, TAVILY_API_KEY, EXA_API_KEY, JINA_API_KEY, BING_API_KEY, MOJEEK_API_KEY, LINKUP_API_KEY, YOU_API_KEY — ` +
+    `The keyless search backends (the Exa free tier and DuckDuckGo) are rate-limited, so searches can fail or come back empty once a limit is hit or the network is blocked. ` +
+    `For reliable web search on this provider, run /search to add an Exa API key, or set EXA_API_KEY (recommended) or one of: ` +
+    `OLLAMA_BASE_URL, OLLAMA_API_KEY, FIRECRAWL_API_KEY, TAVILY_API_KEY, JINA_API_KEY, BING_API_KEY, MOJEEK_API_KEY, LINKUP_API_KEY, YOU_API_KEY — ` +
     `or switch to an Anthropic / Vertex / Foundry provider that supports the native web_search tool.`
   )
 }
@@ -155,10 +155,6 @@ function makeToolSchema(input: Input): BetaWebSearchTool20250305 {
     blocked_domains: input.blocked_domains,
     max_uses: 15, // Allow up to 15 searches per query for better coverage
   }
-}
-
-function isClaudeModel(model: string): boolean {
-  return /claude/i.test(model)
 }
 
 function isCodexResponsesWebSearchEnabled(): boolean {
@@ -254,20 +250,16 @@ function addCodexSource(
   })
 }
 
-function getCodexSources(item: Record<string, any>): unknown[] {
-  if (Array.isArray(item.action?.sources)) {
-    return item.action.sources
-  }
-  if (Array.isArray(item.sources)) {
-    return item.sources
-  }
-  if (Array.isArray(item.result?.sources)) {
-    return item.result.sources
-  }
+function getCodexSources(item: Record<string, unknown>): unknown[] {
+  const action = (item.action ?? {}) as Record<string, unknown>
+  const result = (item.result ?? {}) as Record<string, unknown>
+  if (Array.isArray(action.sources)) return action.sources
+  if (Array.isArray(item.sources)) return item.sources as unknown[]
+  if (Array.isArray(result.sources)) return result.sources
   return []
 }
 
-function extractCodexWebSearchFailure(item: Record<string, any>): string | undefined {
+function extractCodexWebSearchFailure(item: Record<string, unknown>): string | undefined {
   // Codex web_search_call items can carry a status field. When the tool
   // call fails (rate limit, upstream error, model-side guardrail), the
   // parser should surface a meaningful error rather than the generic
@@ -275,10 +267,12 @@ function extractCodexWebSearchFailure(item: Record<string, any>): string | undef
   //   { type: 'web_search_call', status: 'failed', error: { message?: string } }
   //   { type: 'web_search_call', status: 'failed', action: { error?: { message?: string } } }
   if (item?.status !== 'failed') return undefined
+  const error = (item.error ?? {}) as Record<string, unknown>
+  const action = (item.action ?? {}) as Record<string, unknown>
+  const actionError = (action.error ?? {}) as Record<string, unknown>
   const reason =
-    (typeof item.error?.message === 'string' && item.error.message) ||
-    (typeof item.action?.error?.message === 'string' &&
-      item.action.error.message) ||
+    (typeof error.message === 'string' && error.message) ||
+    (typeof actionError.message === 'string' && actionError.message) ||
     (typeof item.error === 'string' && item.error) ||
     undefined
   return reason ? `Web search failed: ${reason}` : 'Web search failed.'
@@ -549,7 +543,7 @@ function shouldUseAdapterProvider(): boolean {
   // Auto mode: native/first-party/Codex take precedence over adapter
   if (isCodexResponsesWebSearchEnabled()) return false
   const provider = getAPIProvider()
-  if (provider === 'firstParty' || provider === 'vertex' || provider === 'foundry') {
+  if ((provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) || provider === 'vertex' || provider === 'foundry') {
     return false
   }
   // No native path available — fall back to adapter
@@ -563,10 +557,10 @@ function shouldUseAdapterProvider(): boolean {
  * Anthropic's web_search_20250305 tool, so falling through to the native
  * path silently produces "Did 0 searches".
  */
-function hasNativeSearchFallback(): boolean {
+export function hasNativeSearchFallback(): boolean {
   if (isCodexResponsesWebSearchEnabled()) return true
   const provider = getAPIProvider()
-  return provider === 'firstParty' || provider === 'vertex' || provider === 'foundry'
+  return (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) || provider === 'vertex' || provider === 'foundry'
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +599,7 @@ export const WebSearchTool = buildTool({
     const model = getMainLoopModel()
 
     // Enable for firstParty
-    if (provider === 'firstParty') {
+    if (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) {
       return true
     }
 

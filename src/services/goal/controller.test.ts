@@ -1,3 +1,4 @@
+import type { ToolUseContext } from '../../Tool.js'
 import { describe, expect, test } from 'bun:test'
 
 import { getDefaultAppState, type AppState } from '../../state/AppStateStore.js'
@@ -8,6 +9,17 @@ import {
 } from './controller.js'
 import type { GoalState } from './types.js'
 import type { AssistantMessage } from '../../types/message.js'
+import {
+  __getInterruptionTraceSnapshotForTests,
+  __resetInterruptionTraceForTests,
+  __waitForInterruptionTraceFlushForTests,
+  registerInterruptionController,
+  requestAbort,
+} from '../../utils/interruptionTrace.js'
+import {
+  acquireSharedMutationLock,
+  releaseSharedMutationLock,
+} from '../../test/sharedMutationLock.js'
 
 function assistant(uuid: string, text: string) {
   // Minimal fixture — cast rather than fabricate the full envelope.
@@ -36,7 +48,7 @@ function makeContext(goal = createGoalState('finish implementation')) {
     options: {
       isNonInteractiveSession: false,
     },
-  } as any
+  } as ToolUseContext
 
   return {
     context,
@@ -45,10 +57,10 @@ function makeContext(goal = createGoalState('finish implementation')) {
   }
 }
 
-async function drain(
-  generator: AsyncGenerator<any, any>,
-): Promise<{ yielded: any[]; returned: any }> {
-  const yielded: any[] = []
+async function drain<Yield, Return>(
+  generator: AsyncGenerator<Yield, Return>,
+): Promise<{ yielded: Yield[]; returned: Return }> {
+  const yielded: Yield[] = []
   while (true) {
     const next = await generator.next()
     if (next.done) return { yielded, returned: next.value }
@@ -57,6 +69,66 @@ async function drain(
 }
 
 describe('goal continuation controller', () => {
+  test.serial('traces goal evaluation start and completion', async () => {
+    await acquireSharedMutationLock('goal/controller trace')
+    const originalTrace = process.env.OPENCLAUDE_INTERRUPT_TRACE
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
+    try {
+      const { context, abortController } = makeContext()
+      registerInterruptionController(abortController, {
+        controllerRole: 'query-root',
+      })
+      await drain(
+        evaluateGoalAfterTurn({
+          messagesForQuery: [],
+          assistantMessages: [assistant('assistant-trace', 'Done.')],
+          toolUseContext: context,
+          querySource: 'repl_main_thread',
+          deps: {
+            evaluateGoal: async () => {
+              requestAbort(abortController, 'user-cancel', {
+                source: 'cancel_keybinding',
+                controllerRole: 'query-root',
+              })
+              return {
+                complete: false,
+                confidence: 0,
+                decision: 'error',
+                reason: 'cancelled',
+                nextInstruction: null,
+              }
+            },
+            saveGoalState: async () => {},
+          },
+        }),
+      )
+
+      const trace = __getInterruptionTraceSnapshotForTests()
+      expect(trace.map(entry => entry.event)).toEqual(
+        expect.arrayContaining([
+          'goal.evaluation_started',
+          'goal.evaluation_completed',
+        ]),
+      )
+      const rootAbort = trace.find(entry => entry.event === 'abort.requested')
+      const completed = trace.find(
+        entry => entry.event === 'goal.evaluation_completed',
+      )
+      expect(rootAbort).toBeDefined()
+      expect(completed).toBeDefined()
+      expect(typeof rootAbort!.eventId).toBe('string')
+      expect(typeof completed!.causalEventId).toBe('string')
+      expect(completed!.causalEventId).toBe(rootAbort!.eventId)
+    } finally {
+      await __waitForInterruptionTraceFlushForTests()
+      __resetInterruptionTraceForTests()
+      if (originalTrace === undefined) delete process.env.OPENCLAUDE_INTERRUPT_TRACE
+      else process.env.OPENCLAUDE_INTERRUPT_TRACE = originalTrace
+      releaseSharedMutationLock()
+    }
+  })
+
   test('evaluator complete => no blocking error, goal achieved', async () => {
     const { context, getState } = makeContext()
     const deps: GoalEvaluationDeps = {
@@ -212,7 +284,7 @@ describe('goal continuation controller', () => {
       evaluateGoalAfterTurn({
         messagesForQuery: Array.from({ length: 100 }, (_, i) =>
           assistant(`prior-${i}`, `prior ${i}`),
-        ) as any,
+        ),
         assistantMessages: [assistant('assistant-1', 'Done.')],
         toolUseContext: context,
         querySource: 'sdk',
@@ -221,7 +293,7 @@ describe('goal continuation controller', () => {
     )
 
     expect(observedMessages.length).toBeLessThanOrEqual(24)
-    expect((observedMessages.at(-1) as any).uuid).toBe('assistant-1')
+    expect((observedMessages.at(-1) as { uuid: string }).uuid).toBe('assistant-1')
   })
 
   test('no goal evaluation for subagents/agent query sources', async () => {
@@ -239,7 +311,7 @@ describe('goal continuation controller', () => {
       evaluateGoalAfterTurn({
         messagesForQuery: [],
         assistantMessages: [assistant('assistant-1', 'Done.')],
-        toolUseContext: { ...context, agentId: 'agent-1' },
+        toolUseContext: { ...context, agentId: 'agent-1' as import('../../types/ids.js').AgentId },
         querySource: 'repl_main_thread',
         deps,
       }),
@@ -428,7 +500,7 @@ describe('goal continuation controller', () => {
       ...context,
       getAppState: () => ({
         ...context.getAppState(),
-        elicitation: { queue: [{}] },
+        elicitation: { queue: [{} as AppState["elicitation"]["queue"][number]] },
       }),
     }
     let calls = 0

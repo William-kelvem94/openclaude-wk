@@ -36,13 +36,13 @@ pkg install nodejs-lts git proot-distro
 
 Verify Node.js:
 ```bash
-node --version  # should be v20+
+node --version  # requires v24.22.1 or newer; Node 26 recommended/default
 ```
 
 ### Step 3 — Clone OpenClaude
 
 ```bash
-git clone https://github.com/Gitlawb/openclaude.git
+git clone https://github.com/Twigpine/openclaude.git
 cd openclaude
 npm install
 npm link
@@ -60,9 +60,12 @@ This downloads ~200–400MB. Wait for it to complete.
 
 ```bash
 proot-distro login ubuntu
-curl -fsSL https://bun.sh/install | bash
+bun_installer="$(mktemp)"
+curl -fsSL https://bun.sh/install -o "$bun_installer"
+bash "$bun_installer" bun-v1.4.4
+rm -f "$bun_installer"
 source ~/.bashrc
-bun --version  # should show 1.3.13+
+bun --version  # should show 1.4.4
 ```
 
 ### Step 6 — Build OpenClaude
@@ -82,7 +85,7 @@ You should see:
 Still inside Ubuntu, add your OpenRouter config to `.bashrc`:
 
 ```bash
-echo 'export CLAUDE_CODE_USE_OPENAI=1' >> ~/.bashrc
+echo 'export OPENCLAUDE_USE_OPENAI=1' >> ~/.bashrc
 echo 'export OPENAI_API_KEY=your_openrouter_key_here' >> ~/.bashrc
 echo 'export OPENAI_BASE_URL=https://openrouter.ai/api/v1' >> ~/.bashrc
 echo 'export OPENAI_MODEL=qwen/qwen3.6-plus-preview:free' >> ~/.bashrc

@@ -1,23 +1,37 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../test/sharedMutationLock.js'
 import { asMockFetch } from '../test/typedMocks.js'
-import * as actualProviders from './model/providers.js'
+
+const providerSpecifier = './model/providers.js'
+const realProvidersForCleanup = {
+  ...await import(
+    `${providerSpecifier}?real=${Date.now()}-${Math.random()}`
+  ),
+}
+
+afterAll(() => {
+  mock.restore()
+  mock.module(providerSpecifier, () => realProvidersForCleanup)
+})
 
 const originalEnv = { ...process.env }
 const originalFetch = globalThis.fetch
 
 function getMockApiProvider() {
-  if (process.env.CLAUDE_CODE_USE_OPENAI === '1') return 'openai'
-  if (process.env.CLAUDE_CODE_USE_GEMINI === '1') return 'gemini'
-  if (process.env.CLAUDE_CODE_USE_GITHUB === '1') return 'github'
+  if (process.env.OPENCLAUDE_USE_OPENAI === '1') return 'openai'
+  if (process.env.OPENCLAUDE_USE_GEMINI === '1') return 'gemini'
+  if (process.env.OPENCLAUDE_USE_GITHUB === '1') return 'github'
   return 'firstParty'
 }
 
 async function importFreshModule() {
   mock.restore()
+  const actualProviders = await import(
+    `./model/providers.ts?actual=${Date.now()}-${Math.random()}`,
+  )
   mock.module('./model/providers.js', () => ({
     ...actualProviders,
     getAPIProvider: getMockApiProvider,
@@ -35,7 +49,6 @@ afterEach(() => {
     process.env = { ...originalEnv }
     globalThis.fetch = originalFetch
     mock.restore()
-    mock.module('./model/providers.js', () => actualProviders)
   } finally {
     releaseSharedMutationLock()
   }
@@ -77,13 +90,13 @@ describe('preconnectAnthropicApi', () => {
   })
 
   test('fetches in first-party mode', async () => {
-    delete process.env.CLAUDE_CODE_USE_OPENAI
-    delete process.env.CLAUDE_CODE_USE_GEMINI
-    delete process.env.CLAUDE_CODE_USE_GITHUB
-    delete process.env.CLAUDE_CODE_USE_MISTRAL
-    delete process.env.CLAUDE_CODE_USE_BEDROCK
-    delete process.env.CLAUDE_CODE_USE_VERTEX
-    delete process.env.CLAUDE_CODE_USE_FOUNDRY
+    delete process.env.OPENCLAUDE_USE_OPENAI
+    delete process.env.OPENCLAUDE_USE_GEMINI
+    delete process.env.OPENCLAUDE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_MISTRAL
+    delete process.env.OPENCLAUDE_USE_BEDROCK
+    delete process.env.OPENCLAUDE_USE_VERTEX
+    delete process.env.OPENCLAUDE_USE_FOUNDRY
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_BASE
     delete process.env.OPENAI_MODEL
@@ -100,13 +113,9 @@ describe('preconnectAnthropicApi', () => {
     delete process.env.HTTP_PROXY
     delete process.env.http_proxy
     delete process.env.ANTHROPIC_UNIX_SOCKET
-    delete process.env.CLAUDE_CODE_CLIENT_CERT
-    delete process.env.CLAUDE_CODE_CLIENT_KEY
+    delete process.env.OPENCLAUDE_CLIENT_CERT
+    delete process.env.OPENCLAUDE_CLIENT_KEY
 
-    mock.module('./model/providers.js', () => ({
-      ...actualProviders,
-      getAPIProvider: () => 'firstParty',
-    }))
     const fetchMock = mock(() => Promise.resolve(new Response(null, { status: 200 })))
     globalThis.fetch = asMockFetch(fetchMock)
 
@@ -114,6 +123,17 @@ describe('preconnectAnthropicApi', () => {
     preconnectAnthropicApi('firstParty')
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  test('does not preconnect to a custom Anthropic endpoint', async () => {
+    process.env.ANTHROPIC_BASE_URL = 'https://tenant.example'
+    const fetchMock = mock(() => Promise.resolve(new Response(null, { status: 200 })))
+    globalThis.fetch = asMockFetch(fetchMock)
+
+    const { preconnectAnthropicApi } = await importFreshModule()
+    preconnectAnthropicApi('firstParty')
+
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   test('keeps non-mocked provider exports available to neighboring imports', async () => {

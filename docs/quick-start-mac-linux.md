@@ -4,7 +4,7 @@ This guide uses a standard shell such as Terminal, iTerm, bash, or zsh.
 
 ## 1. Install Node.js
 
-Install Node.js 22 LTS or newer from:
+Install Node.js 24.22.1 or newer (Node 26 recommended/default) from:
 
 - `https://nodejs.org/`
 
@@ -18,8 +18,19 @@ npm --version
 ## 2. Install OpenClaude
 
 ```bash
-npm install -g @gitlawb/openclaude@latest
+npm install -g @twigpine/openclaude@latest
 ```
+
+Upgrading from `@gitlawb/openclaude`? The package moved to the `@twigpine`
+scope and the old one is no longer updated. npm will not install one over the
+other because both provide the `openclaude` command, so remove the old package
+first:
+
+```bash
+npm uninstall -g @gitlawb/openclaude
+npm install -g @twigpine/openclaude@latest
+```
+
 On Arch Linux, you can alternatively install OpenClaude via the community-maintained [AUR package](https://aur.archlinux.org/packages/openclaude):
 
 ```bash
@@ -32,7 +43,7 @@ paru -S openclaude
 Replace `sk-your-key-here` with your real key.
 
 ```bash
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_API_KEY=sk-your-key-here
 export OPENAI_MODEL=gpt-4o
 
@@ -42,7 +53,7 @@ openclaude
 ### Option B: DeepSeek
 
 ```bash
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_API_KEY=sk-your-key-here
 export OPENAI_BASE_URL=https://api.deepseek.com/v1
 export OPENAI_MODEL=deepseek-v4-flash
@@ -63,7 +74,7 @@ Then run:
 ```bash
 ollama pull llama3.1:8b
 
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_BASE_URL=http://localhost:11434/v1
 export OPENAI_MODEL=llama3.1:8b
 
@@ -100,7 +111,7 @@ Then in LM Studio:
 Then run:
 
 ```bash
-export CLAUDE_CODE_USE_OPENAI=1
+export OPENCLAUDE_USE_OPENAI=1
 export OPENAI_BASE_URL=http://localhost:1234/v1
 export OPENAI_MODEL=your-model-name
 # export OPENAI_API_KEY=lmstudio  # optional: some users need a dummy key
@@ -160,7 +171,7 @@ Check the basics:
 
 **Via npm:**
 ```bash
-npm install -g @gitlawb/openclaude@latest
+npm install -g @twigpine/openclaude@latest
 ```
 
 **Via AUR:**
@@ -173,7 +184,7 @@ paru
 
 **Via npm:**
 ```bash
-npm uninstall -g @gitlawb/openclaude
+npm uninstall -g @twigpine/openclaude
 ```
 
 **Via AUR (Arch Linux):**

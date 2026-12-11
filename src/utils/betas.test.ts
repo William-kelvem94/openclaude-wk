@@ -20,13 +20,13 @@ import { setSdkBetas } from '../bootstrap/state.js'
 // we scrub every key before and after each test, and each test sets only the
 // vars it explicitly needs.
 const PROVIDER_ENV_KEYS = [
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_FOUNDRY',
   'NVIDIA_NIM',
   'MINIMAX_API_KEY',
   'XAI_API_KEY',
@@ -43,8 +43,10 @@ const PROVIDER_ENV_KEYS = [
   // the getAPIProvider switch, so a leaked key is interpreted as the
   // default anthropic provider.
   'FIREWORKS_API_KEY',
+  'LONGCAT_API_KEY',
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_MODEL',
   'ANTHROPIC_BETAS',
   'OPENAI_BASE_URL',
@@ -54,11 +56,11 @@ const PROVIDER_ENV_KEYS = [
   'OPENAI_MODEL',
   'OPENAI_API_KEY',
   'USER_TYPE',
-  'CLAUDE_CODE_ENTRYPOINT',
+  'OPENCLAUDE_ENTRYPOINT',
   'DISABLE_INTERLEAVED_THINKING',
-  'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  'OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
 ] as const
 
 function clearProviderEnv(): void {
@@ -125,13 +127,13 @@ const MODEL = 'claude-sonnet-4-5'
 // --- getMergedBetas: non-Anthropic providers return [] ---
 
 test('getMergedBetas returns [] for the openai provider', async () => {
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   const { getMergedBetas } = await importFreshBetas()
   expect(getMergedBetas(MODEL)).toEqual([])
 })
 
 test('getMergedBetas returns [] for the gemini provider', async () => {
-  process.env.CLAUDE_CODE_USE_GEMINI = '1'
+  process.env.OPENCLAUDE_USE_GEMINI = '1'
   const { getMergedBetas } = await importFreshBetas()
   expect(getMergedBetas(MODEL)).toEqual([])
 })
@@ -157,19 +159,19 @@ test('modelSupportsStructuredOutputs covers the recent Opus models (4.8/4.7/4.6)
 })
 
 test('getMergedBetas returns a non-empty list for the bedrock provider', async () => {
-  process.env.CLAUDE_CODE_USE_BEDROCK = '1'
+  process.env.OPENCLAUDE_USE_BEDROCK = '1'
   const { getMergedBetas } = await importFreshBetas()
   expect(getMergedBetas(MODEL).length).toBeGreaterThan(0)
 })
 
 test('getMergedBetas returns a non-empty list for the vertex provider', async () => {
-  process.env.CLAUDE_CODE_USE_VERTEX = '1'
+  process.env.OPENCLAUDE_USE_VERTEX = '1'
   const { getMergedBetas } = await importFreshBetas()
   expect(getMergedBetas(MODEL).length).toBeGreaterThan(0)
 })
 
 test('getMergedBetas returns a non-empty list for the foundry provider', async () => {
-  process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
+  process.env.OPENCLAUDE_USE_FOUNDRY = '1'
   const { getMergedBetas } = await importFreshBetas()
   expect(getMergedBetas(MODEL).length).toBeGreaterThan(0)
 })
@@ -178,7 +180,7 @@ test('getMergedBetas returns a non-empty list in GitHub Native Anthropic mode', 
   // GitHub resolves to the (non-Anthropic) "github" provider, but when the
   // model is a Claude model the request uses Anthropic native format, so the
   // beta headers must still flow through.
-  process.env.CLAUDE_CODE_USE_GITHUB = '1'
+  process.env.OPENCLAUDE_USE_GITHUB = '1'
   process.env.ANTHROPIC_BASE_URL = 'https://api.githubcopilot.com'
   process.env.ANTHROPIC_API_KEY = 'gh-token'
   process.env.OPENAI_MODEL = MODEL
@@ -187,13 +189,13 @@ test('getMergedBetas returns a non-empty list in GitHub Native Anthropic mode', 
 })
 
 test('getMergedBetas returns [] for GitHub with a non-Claude model', async () => {
-  // The risky half of the provider gate: CLAUDE_CODE_USE_GITHUB=1 with a
+  // The risky half of the provider gate: OPENCLAUDE_USE_GITHUB=1 with a
   // non-Claude model resolves to the "github" provider, but since the model
   // is not a Claude model, isGithubNativeAnthropicMode() returns false and
   // the gate must strip the Anthropic-only beta headers. A future broadening
   // of isGithubNativeAnthropicMode() (e.g. matching on the wrong substring)
   // would silently re-introduce these for OpenAI-style models.
-  process.env.CLAUDE_CODE_USE_GITHUB = '1'
+  process.env.OPENCLAUDE_USE_GITHUB = '1'
   process.env.ANTHROPIC_BASE_URL = 'https://api.githubcopilot.com'
   process.env.ANTHROPIC_API_KEY = 'gh-token'
   process.env.OPENAI_MODEL = 'gpt-4o-mini'
@@ -208,38 +210,87 @@ test('isAnthropicProvider is true for firstParty', async () => {
   expect(isAnthropicProvider()).toBe(true)
 })
 
+test('custom Anthropic proxy endpoints do not receive first-party beta headers', async () => {
+  process.env.ANTHROPIC_BASE_URL = 'https://tenant.example'
+  process.env.ANTHROPIC_MODEL = 'tenant-model'
+  process.env.ANTHROPIC_AUTH_TOKEN = 'tenant-token'
+  process.env.ANTHROPIC_BETAS = 'tenant-beta-2026-01-01'
+
+  const {
+    getMergedBetas,
+    getModelBetas,
+    isAnthropicProvider,
+    modelSupportsAutoMode,
+    modelSupportsContextManagement,
+    modelSupportsISP,
+    modelSupportsStructuredOutputs,
+    shouldIncludeFirstPartyOnlyBetas,
+    shouldUseGlobalCacheScope,
+  } = await importFreshBetas()
+  expect(isAnthropicProvider()).toBe(false)
+  expect(getMergedBetas('tenant-model')).toEqual([])
+  expect(getModelBetas('claude-sonnet-4-6')).toEqual([])
+  expect(modelSupportsISP('claude-sonnet-4-5')).toBe(true)
+  expect(modelSupportsContextManagement('claude-sonnet-4-5')).toBe(true)
+  expect(modelSupportsStructuredOutputs('claude-sonnet-4-5')).toBe(false)
+  expect(modelSupportsAutoMode('claude-sonnet-4-5')).toBe(false)
+  expect(shouldIncludeFirstPartyOnlyBetas()).toBe(false)
+  expect(shouldUseGlobalCacheScope()).toBe(false)
+})
+
+test('switching from first-party Anthropic to a custom proxy clears beta headers', async () => {
+  const { getModelBetas } = await importFreshBetas()
+  expect(getModelBetas('claude-sonnet-4-6')).not.toEqual([])
+
+  process.env.ANTHROPIC_BASE_URL = 'https://tenant.example'
+  process.env.ANTHROPIC_MODEL = 'claude-sonnet-4-6'
+  process.env.ANTHROPIC_AUTH_TOKEN = 'tenant-token'
+  process.env.ANTHROPIC_BETAS = 'tenant-beta-2026-01-01'
+
+  expect(getModelBetas('claude-sonnet-4-6')).toEqual([])
+})
+
+test('first-party Anthropic retains the beta gates excluded for custom proxies', async () => {
+  const {
+    shouldIncludeFirstPartyOnlyBetas,
+    shouldUseGlobalCacheScope,
+  } = await importFreshBetas()
+  expect(shouldIncludeFirstPartyOnlyBetas()).toBe(true)
+  expect(shouldUseGlobalCacheScope()).toBe(true)
+})
+
 test('isAnthropicProvider is true for bedrock', async () => {
-  process.env.CLAUDE_CODE_USE_BEDROCK = '1'
+  process.env.OPENCLAUDE_USE_BEDROCK = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(true)
 })
 
 test('isAnthropicProvider is true for vertex', async () => {
-  process.env.CLAUDE_CODE_USE_VERTEX = '1'
+  process.env.OPENCLAUDE_USE_VERTEX = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(true)
 })
 
 test('isAnthropicProvider is true for foundry', async () => {
-  process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
+  process.env.OPENCLAUDE_USE_FOUNDRY = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(true)
 })
 
 test('isAnthropicProvider is false for the openai provider', async () => {
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(false)
 })
 
 test('isAnthropicProvider is false for the gemini provider', async () => {
-  process.env.CLAUDE_CODE_USE_GEMINI = '1'
+  process.env.OPENCLAUDE_USE_GEMINI = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(false)
 })
 
 test('isAnthropicProvider is false for the mistral provider', async () => {
-  process.env.CLAUDE_CODE_USE_MISTRAL = '1'
+  process.env.OPENCLAUDE_USE_MISTRAL = '1'
   const { isAnthropicProvider } = await importFreshBetas()
   expect(isAnthropicProvider()).toBe(false)
 })

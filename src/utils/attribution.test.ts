@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import {
   getClientType,
   getMainLoopModelOverride,
@@ -6,88 +6,29 @@ import {
   setClientType,
   setMainLoopModelOverride,
 } from '../bootstrap/state.js'
-import * as actualModel from './model/model.js'
-import * as actualProviders from './model/providers.js'
 import {
   resetSettingsCache,
   setSessionSettingsCache,
 } from './settings/settingsCache.js'
-import * as realSettings from './settings/settings.js'
 import type { SettingsJson } from './settings/types.js'
 
-const actualSettings = { ...realSettings }
-
-function restoredGovernancePolicyModule() {
-  const getForbiddenCommitMessagePatterns = (): string[] => {
-    const patterns: string[] = []
-    const sourceNames = [
-      'userSettings',
-      'projectSettings',
-      'localSettings',
-      'policySettings',
-      'flagSettings',
-    ]
-    for (const source of sourceNames) {
-      const sourcePatterns =
-        actualSettings.getSettingsForSource(source as never)?.git
-          ?.forbiddenCommitMessagePatterns ?? []
-      for (const pattern of sourcePatterns) {
-        if (!patterns.includes(pattern)) {
-          patterns.push(pattern)
-        }
-      }
-    }
-    return patterns
-  }
-
-  const findForbiddenCommitMessagePattern = (message: string): string | null => {
-    const normalizedMessage = message.toLocaleLowerCase()
-    for (const pattern of getForbiddenCommitMessagePatterns()) {
-      if (pattern && normalizedMessage.includes(pattern.toLocaleLowerCase())) {
-        return pattern
-      }
-    }
-    return null
-  }
-
-  const sourceHasGitFlag = (
-    key: 'addAICoAuthor' | 'addGeneratedWithFooter',
-    value: boolean,
-  ): boolean =>
-    [
-      'userSettings',
-      'projectSettings',
-      'localSettings',
-      'policySettings',
-      'flagSettings',
-    ].some(
-      source =>
-        actualSettings.getSettingsForSource(source as never)?.git?.[key] ===
-        value,
-    )
-
-  return {
-    getGitAttributionOptIns: () => {
-      const git = actualSettings.getInitialSettings().git
-      return {
-        addAICoAuthor: git?.addAICoAuthor === true,
-        addGeneratedWithFooter: git?.addGeneratedWithFooter === true,
-      }
-    },
-    isGeneratedCommitAttributionBlocked: () =>
-      sourceHasGitFlag('addAICoAuthor', false),
-    isGeneratedPrAttributionBlocked: () =>
-      sourceHasGitFlag('addGeneratedWithFooter', false),
-    isGitAttributionBlocked: () =>
-      sourceHasGitFlag('addAICoAuthor', false) ||
-      sourceHasGitFlag('addGeneratedWithFooter', false),
-    getForbiddenCommitMessagePatterns,
-    findForbiddenCommitMessagePattern,
-    isMemoryWriteApprovalRequired: () =>
-      actualSettings.getInitialSettings().memory?.requireApprovalBeforeWrite !==
-      false,
-  }
+const nonce = `${Date.now()}-${Math.random()}`
+const actualProviders = {
+  ...await import(`./model/providers.js?real=${nonce}`),
 }
+const actualModel = {
+  ...await import(`./model/model.js?real=${nonce}`),
+}
+const actualSettings = {
+  ...await import(`./settings/settings.js?real=${nonce}`),
+}
+
+afterAll(() => {
+  mock.restore()
+  mock.module('./model/providers.js', () => actualProviders)
+  mock.module('./model/model.js', () => actualModel)
+  mock.module('./settings/settings.js', () => actualSettings)
+})
 
 let getAttributionTexts: (typeof import('./attribution.js'))['getAttributionTexts']
 let getDefaultCommitCoAuthorEmail: (typeof import('./attribution.js'))[
@@ -103,17 +44,17 @@ let testSettings: SettingsJson = {}
 
 const originalEnv = {
   ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL,
-  CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED:
-    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED,
-  CLAUDE_CODE_USE_BEDROCK: process.env.CLAUDE_CODE_USE_BEDROCK,
-  CLAUDE_CODE_USE_FOUNDRY: process.env.CLAUDE_CODE_USE_FOUNDRY,
-  CLAUDE_CODE_USE_GEMINI: process.env.CLAUDE_CODE_USE_GEMINI,
-  CLAUDE_CODE_USE_GITHUB: process.env.CLAUDE_CODE_USE_GITHUB,
-  CLAUDE_CODE_USE_MISTRAL: process.env.CLAUDE_CODE_USE_MISTRAL,
-  CLAUDE_CODE_USE_OPENAI: process.env.CLAUDE_CODE_USE_OPENAI,
-  CLAUDE_CODE_USE_VERTEX: process.env.CLAUDE_CODE_USE_VERTEX,
-  CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID:
-    process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID,
+  OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED:
+    process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED,
+  OPENCLAUDE_USE_BEDROCK: process.env.OPENCLAUDE_USE_BEDROCK,
+  OPENCLAUDE_USE_FOUNDRY: process.env.OPENCLAUDE_USE_FOUNDRY,
+  OPENCLAUDE_USE_GEMINI: process.env.OPENCLAUDE_USE_GEMINI,
+  OPENCLAUDE_USE_GITHUB: process.env.OPENCLAUDE_USE_GITHUB,
+  OPENCLAUDE_USE_MISTRAL: process.env.OPENCLAUDE_USE_MISTRAL,
+  OPENCLAUDE_USE_OPENAI: process.env.OPENCLAUDE_USE_OPENAI,
+  OPENCLAUDE_USE_VERTEX: process.env.OPENCLAUDE_USE_VERTEX,
+  OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID:
+    process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID,
   NVIDIA_NIM: process.env.NVIDIA_NIM,
   OPENAI_MODEL: process.env.OPENAI_MODEL,
   OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
@@ -136,7 +77,7 @@ const originalEnv = {
   BNKR_API_KEY: process.env.BNKR_API_KEY,
   OPENCLAUDE_DISABLE_CO_AUTHORED_BY:
     process.env.OPENCLAUDE_DISABLE_CO_AUTHORED_BY,
-  CLAUDE_CODE_REMOTE_SESSION_ID: process.env.CLAUDE_CODE_REMOTE_SESSION_ID,
+  OPENCLAUDE_REMOTE_SESSION_ID: process.env.OPENCLAUDE_REMOTE_SESSION_ID,
   SESSION_INGRESS_URL: process.env.SESSION_INGRESS_URL,
   USER_TYPE: process.env.USER_TYPE,
 }
@@ -144,7 +85,7 @@ const originalClientType = getClientType()
 const originalMainLoopModelOverride = getMainLoopModelOverride()
 
 const defaultPrAttribution =
-  '🤖 Generated with [OpenClaude](https://github.com/Gitlawb/openclaude)'
+  '🤖 Generated with [OpenClaude](https://github.com/Twigpine/openclaude)'
 
 function useSettings(settings: SettingsJson): void {
   testSettings = settings
@@ -168,14 +109,14 @@ beforeEach(async () => {
   testSettings = {}
   setClientType('cli')
   setMainLoopModelOverride(undefined)
-  delete process.env.CLAUDE_CODE_USE_GEMINI
-  delete process.env.CLAUDE_CODE_USE_GITHUB
-  delete process.env.CLAUDE_CODE_USE_MISTRAL
-  delete process.env.CLAUDE_CODE_USE_BEDROCK
-  delete process.env.CLAUDE_CODE_USE_VERTEX
-  delete process.env.CLAUDE_CODE_USE_FOUNDRY
-  delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED
-  delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID
+  delete process.env.OPENCLAUDE_USE_GEMINI
+  delete process.env.OPENCLAUDE_USE_GITHUB
+  delete process.env.OPENCLAUDE_USE_MISTRAL
+  delete process.env.OPENCLAUDE_USE_BEDROCK
+  delete process.env.OPENCLAUDE_USE_VERTEX
+  delete process.env.OPENCLAUDE_USE_FOUNDRY
+  delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED
+  delete process.env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID
   delete process.env.NVIDIA_NIM
   delete process.env.OPENAI_BASE_URL
   delete process.env.OPENAI_API_BASE
@@ -193,11 +134,11 @@ beforeEach(async () => {
   delete process.env.VENICE_API_KEY
   delete process.env.MIMO_API_KEY
   delete process.env.BNKR_API_KEY
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_MODEL = 'gpt-5.5'
   setMainLoopModelOverride('gpt-5.5')
   delete process.env.OPENCLAUDE_DISABLE_CO_AUTHORED_BY
-  delete process.env.CLAUDE_CODE_REMOTE_SESSION_ID
+  delete process.env.OPENCLAUDE_REMOTE_SESSION_ID
   delete process.env.SESSION_INGRESS_URL
   delete process.env.USER_TYPE
 
@@ -218,25 +159,6 @@ beforeEach(async () => {
     getSettings_DEPRECATED: () => testSettings,
     getSettingsForSource: () => testSettings,
   }))
-  mock.module('./governancePolicy.js', () => ({
-    getGitAttributionOptIns: () => ({
-      addAICoAuthor: testSettings.git?.addAICoAuthor === true,
-      addGeneratedWithFooter:
-        testSettings.git?.addGeneratedWithFooter === true,
-    }),
-    isGeneratedCommitAttributionBlocked: () =>
-      testSettings.git?.addAICoAuthor === false,
-    isGeneratedPrAttributionBlocked: () =>
-      testSettings.git?.addGeneratedWithFooter === false,
-    isGitAttributionBlocked: () =>
-      testSettings.git?.addAICoAuthor === false ||
-      testSettings.git?.addGeneratedWithFooter === false,
-    getForbiddenCommitMessagePatterns: () =>
-      testSettings.git?.forbiddenCommitMessagePatterns ?? [],
-    findForbiddenCommitMessagePattern: () => null,
-    isMemoryWriteApprovalRequired: () =>
-      testSettings.memory?.requireApprovalBeforeWrite !== false,
-  }))
   const attribution = await import(
     `./attribution.ts?attributionTest=${Date.now()}-${Math.random()}`
   )
@@ -253,8 +175,9 @@ afterEach(() => {
   testSettings = {}
   setClientType(originalClientType)
   setMainLoopModelOverride(originalMainLoopModelOverride)
+  mock.module('./model/model.js', () => actualModel)
+  mock.module('./model/providers.js', () => actualProviders)
   mock.module('./settings/settings.js', () => actualSettings)
-  mock.module('./governancePolicy.js', restoredGovernancePolicyModule)
   restoreEnv()
 })
 
@@ -452,7 +375,7 @@ describe('getAttributionTexts', () => {
 
   it('preserves remote session attribution separately from local git attribution defaults', () => {
     setClientType('remote')
-    process.env.CLAUDE_CODE_REMOTE_SESSION_ID = 'session_remote_123'
+    process.env.OPENCLAUDE_REMOTE_SESSION_ID = 'session_remote_123'
     useSettings({})
 
     expect(getAttributionTexts()).toEqual({

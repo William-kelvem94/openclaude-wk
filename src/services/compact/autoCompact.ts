@@ -4,8 +4,13 @@ import { getSdkBetas } from '../../bootstrap/state.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
+import { resolveAutoCompactTokenPercent } from '../../utils/autoCompactTokenPercent.js'
 import { getGlobalConfig } from '../../utils/config.js'
-import { getContextWindowForModel } from '../../utils/context.js'
+import {
+  getContextWindowForModel,
+  getSessionContextWindowOverride,
+  resolveContextWindowForModel,
+} from '../../utils/context.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
@@ -13,7 +18,10 @@ import type { CacheSafeParams } from '../../utils/forkedAgent.js'
 import { logError } from '../../utils/log.js'
 import { tokenCountWithEstimation } from '../../utils/tokens.js'
 import { partitionContext } from '../../utils/contextPartitioning.js'
-import { pruneByRelevance } from '../../utils/relevancePruning.js'
+import {
+  normalizeCompactTailTurns,
+  pruneByRelevance,
+} from '../../utils/relevancePruning.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { getMaxOutputTokensForModel } from '../api/claude.js'
 import { notifyCompaction } from '../api/promptCacheBreakDetection.js'
@@ -32,15 +40,35 @@ import { trySessionMemoryCompaction } from './sessionMemoryCompact.js'
 const MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000
 
 // Returns the context window size minus the max output tokens for the model
-export function getEffectiveContextWindowSize(model: string): number {
+export function getEffectiveContextWindowSize(
+  model: string,
+  runtimeLimits?: { contextWindow?: number; maxOutputTokens?: number },
+): number {
   const reservedTokensForSummary = Math.min(
-    getMaxOutputTokensForModel(model),
+    runtimeLimits?.maxOutputTokens ?? getMaxOutputTokensForModel(model),
     MAX_OUTPUT_TOKENS_FOR_SUMMARY,
   )
-  let contextWindow = getContextWindowForModel(model, getSdkBetas())
+  let contextWindow = getContextWindowForModel(
+    model,
+    getSdkBetas(),
+    runtimeLimits,
+  )
 
-  const autoCompactWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW
-  if (autoCompactWindow) {
+  // An explicit per-model session setting is more specific than the legacy
+  // auto-compact cap. Otherwise that cap can silently keep a newly configured
+  // large context window stuck at (for example) 100k for compaction decisions.
+  const internalContextWindowOverride =
+    process.env.USER_TYPE === 'ant'
+      ? parseInt(process.env.OPENCLAUDE_MAX_CONTEXT_TOKENS ?? '', 10)
+      : NaN
+  const internalOverrideTakesPrecedence =
+    Number.isFinite(internalContextWindowOverride) &&
+    internalContextWindowOverride > 0
+  const hasSessionOverride =
+    getSessionContextWindowOverride(model) !== undefined &&
+    !internalOverrideTakesPrecedence
+  const autoCompactWindow = process.env.OPENCLAUDE_AUTO_COMPACT_WINDOW
+  if (autoCompactWindow && !hasSessionOverride) {
     const parsed = parseInt(autoCompactWindow, 10)
     if (!isNaN(parsed) && parsed > 0) {
       contextWindow = Math.min(contextWindow, parsed)
@@ -49,8 +77,12 @@ export function getEffectiveContextWindowSize(model: string): number {
 
   // Floor: effective context must be at least the summary reservation plus a
   // usable buffer. If it goes lower, the auto-compact threshold becomes
-  // negative and fires on every message (issue #635).
-  const autocompactBuffer = 13_000 // must match AUTOCOMPACT_BUFFER_TOKENS
+  // negative and fires on every message (issue #635). This floor buffer is
+  // intentionally decoupled from AUTOCOMPACT_BUFFER_TOKENS: the latter is the
+  // (larger) threshold buffer used by getAutoCompactThreshold(), while this
+  // stays at the conservative 13k so getEffectiveContextWindowSize() —
+  // also consumed by tool-history compression — is unchanged (issue #1949).
+  const autocompactBuffer = AUTOCOMPACT_FLOOR_BUFFER_TOKENS
   const effectiveContext = contextWindow - reservedTokensForSummary
   return Math.max(effectiveContext, reservedTokensForSummary + autocompactBuffer)
 }
@@ -68,18 +100,48 @@ export type AutoCompactTrackingState = {
   // threaded through query() callers rather than serialized into transcripts.
   nextRetryAtMs?: number
   lastFailureAtMs?: number
-  // When set, bypasses shouldAutoCompact() token threshold and user-disable checks.
-  // Used by memory pressure and message count guards to force compaction
-  // even when token usage is below the normal autocompact threshold.
-  forceReason?: 'memory-pressure' | 'message-count'
+  // When set, bypasses the normal token threshold. Message-count and
+  // provider-overflow recovery also bypass user-disable; process-memory
+  // pressure respects that setting.
+  forceReason?: 'memory-pressure' | 'message-count' | 'context-overflow'
+  // Set when the built-in active-message hard cap (not the configurable
+  // message-count threshold) forced compaction. The hard cap is a safety net
+  // and stays outside the token-pressure gate.
+  hardCapForced?: boolean
 }
 
-export const AUTOCOMPACT_BUFFER_TOKENS = 13_000
+// Threshold buffer: auto-compact fires when token usage reaches this far below
+// the effective context window. Bumped from 13_000 -> 30_000 so compaction runs
+// earlier and with less accumulated history, bounding per-turn latency growth
+// in a single session (issue #1949). Kept below the effective-context floor
+// (AUTOCOMPACT_FLOOR_BUFFER_TOKENS) for large-context models; for small-context
+// models getAutoCompactThreshold() falls back to the floor buffer so the
+// threshold can never go negative (issue #635).
+export const AUTOCOMPACT_BUFFER_TOKENS = 30_000
+
+// Conservative floor buffer for getEffectiveContextWindowSize(). Must guarantee
+// a non-negative auto-compact threshold for small-context models, so it stays at
+// the pre-#1949 value of 13_000 and is decoupled from AUTOCOMPACT_BUFFER_TOKENS.
+const AUTOCOMPACT_FLOOR_BUFFER_TOKENS = 13_000
+
 export const WARNING_THRESHOLD_BUFFER_TOKENS = 20_000
 export const ERROR_THRESHOLD_BUFFER_TOKENS = 20_000
 export const MANUAL_COMPACT_BUFFER_TOKENS = 3_000
 
 export const AUTOCOMPACT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000
+
+// The message-count safety net exists to bound per-turn latency growth in
+// long sessions, but it must not summarize a conversation that is barely
+// using its context (#2303). Require meaningful token pressure before an
+// over-limit message count can force a compaction.
+export const MESSAGE_COUNT_COMPACTION_MIN_TOKEN_RATIO = 0.5
+
+// Minimum completed turns between proactive auto-compactions. Without this,
+// a compaction that keeps only a small tail can re-cross the trigger within
+// a couple of turns and repeatedly replace the conversation (#2303).
+// Provider-confirmed context-overflow recovery is exempt: it is a real
+// error condition and must not be deferred.
+export const MIN_TURNS_BETWEEN_AUTOCOMPACTS = 2
 
 // Minimum cooldown override allowed via OPENCLAUDE_AUTOCOMPACT_FAILURE_COOLDOWN_MS.
 // Values below this floor are rejected (function falls back to the default) so
@@ -170,19 +232,32 @@ export function resolveAutoCompactCircuitBreakerState(args: {
 export function getAutoCompactThreshold(model: string): number {
   const effectiveContextWindow = getEffectiveContextWindowSize(model)
 
-  const autocompactThreshold =
-    effectiveContextWindow - AUTOCOMPACT_BUFFER_TOKENS
+  // Increase the buffer gradually between the old 13k and new 30k values.
+  // This keeps the threshold monotonic and preserves the 20k warning/error
+  // headroom consumed by calculateTokenWarningState(). A direct switch would
+  // make a one-token window increase cause an earlier compact, and can make
+  // the warning threshold negative for mid-sized context windows.
+  const buffer = Math.min(
+    AUTOCOMPACT_BUFFER_TOKENS,
+    Math.max(
+      AUTOCOMPACT_FLOOR_BUFFER_TOKENS,
+      effectiveContextWindow - AUTOCOMPACT_BUFFER_TOKENS,
+    ),
+  )
+  const autocompactThreshold = effectiveContextWindow - buffer
 
-  // Override for easier testing of autocompact
-  const envPercent = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
-  if (envPercent) {
-    const parsed = parseFloat(envPercent)
-    if (!isNaN(parsed) && parsed > 0 && parsed <= 100) {
-      const percentageThreshold = Math.floor(
-        effectiveContextWindow * (parsed / 100),
-      )
-      return Math.min(percentageThreshold, autocompactThreshold)
-    }
+  // Token-percent trigger: a saved /config percentage takes precedence over
+  // OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE. The percentage is of effective
+  // context and is earlier-only: it never postpones the normal threshold.
+  const percent = resolveAutoCompactTokenPercent(
+    getGlobalConfig().autoCompactTokenPercent,
+    process.env.OPENCLAUDE_AUTOCOMPACT_PCT_OVERRIDE,
+  )
+  if (percent !== undefined) {
+    const percentageThreshold = Math.floor(
+      effectiveContextWindow * (percent / 100),
+    )
+    return Math.min(percentageThreshold, autocompactThreshold)
   }
 
   return autocompactThreshold
@@ -227,7 +302,7 @@ export function calculateTokenWarningState(
     actualContextWindow - MANUAL_COMPACT_BUFFER_TOKENS
 
   // Allow override for testing
-  const blockingLimitOverride = process.env.CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE
+  const blockingLimitOverride = process.env.OPENCLAUDE_BLOCKING_LIMIT_OVERRIDE
   const parsedOverride = blockingLimitOverride
     ? parseInt(blockingLimitOverride, 10)
     : NaN
@@ -260,6 +335,15 @@ export function isAutoCompactEnabled(): boolean {
   return userConfig.autoCompactEnabled
 }
 
+/**
+ * True when the model's capacity could not be resolved and budgeting fell
+ * back to a guessed window. Proactive compaction must not run against a
+ * guessed capacity (#2303); only provider-confirmed overflow is allowed.
+ */
+export function hasUnknownContextWindow(model: string): boolean {
+  return resolveContextWindowForModel(model, getSdkBetas()).source === 'fallback'
+}
+
 export async function shouldAutoCompact(
   messages: Message[],
   model: string,
@@ -268,9 +352,12 @@ export async function shouldAutoCompact(
   // pre-snip context, so tokenCountWithEstimation can't see the savings.
   // Subtract the rough-delta that snip already computed.
   snipTokensFreed = 0,
-  // When set, skip user-disable and token-threshold checks but still run
-  // recursion/context-collapse guards. Used by runtime safety signals.
+  // When set, skip the token threshold but still run recursion and
+  // context-collapse guards. Only message-count and provider-overflow also
+  // bypass a user-disabled auto-compact setting.
   forceReason?: AutoCompactTrackingState['forceReason'],
+  // The hard-cap safety net is exempt from the message-count token gate.
+  hardCapForced = false,
 ): Promise<boolean> {
   // Recursion guards. session_memory and compact are forked agents that
   // would deadlock.
@@ -288,7 +375,15 @@ export async function shouldAutoCompact(
     }
   }
 
-  if (!forceReason && !isAutoCompactEnabled()) {
+  // Process memory pressure is not evidence that this conversation exhausted
+  // its context. Keep cache pruning available, but honor the user's disabled
+  // auto-compact choice rather than unexpectedly summarizing a short
+  // conversation (#1985). Explicit message-count and provider-overflow
+  // recovery remain forced compaction paths.
+  if (
+    !isAutoCompactEnabled() &&
+    (!forceReason || forceReason === 'memory-pressure')
+  ) {
     return false
   }
 
@@ -318,7 +413,7 @@ export async function shouldAutoCompact(
   // sessionMemory + manual /compact working.
   //
   // hasActiveReduction() folds in the enablement check (so the
-  // CLAUDE_CONTEXT_COLLAPSE env override is honored here too) but also
+  // OPENCLAUDE_CONTEXT_COLLAPSE env override is honored here too) but also
   // requires collapse to actually hold a committed/staged reduction.
   // require() inside the block breaks the init-time cycle (this file exports
   // getEffectiveContextWindowSize which collapse's index imports).
@@ -337,16 +432,40 @@ export async function shouldAutoCompact(
     }
   }
 
+  const tokenCount = tokenCountWithEstimation(messages) - snipTokensFreed
+  const threshold = getAutoCompactThreshold(model)
+  const effectiveWindow = getEffectiveContextWindowSize(model)
+
+  // Fail closed on unknown capacity (#2303). A fallback window is a guess,
+  // so token-pressure decisions cannot be trusted against it. Only a
+  // provider-confirmed context-overflow is a real signal in that case.
+  if (hasUnknownContextWindow(model) && forceReason !== 'context-overflow') {
+    logForDebugging(
+      'autocompact: skipped — unknown context window capacity',
+      { level: 'warn' },
+    )
+    return false
+  }
+
   if (forceReason) {
+    // The message-count safety net must not summarize a conversation that is
+    // barely using its context (#2303). Keep the guard proportional to the
+    // model's own threshold so it works across all providers.
+    if (
+      forceReason === 'message-count' &&
+      !hardCapForced &&
+      tokenCount < threshold * MESSAGE_COUNT_COMPACTION_MIN_TOKEN_RATIO
+    ) {
+      logForDebugging(
+        `autocompact: message-count trigger deferred — tokens=${tokenCount} below guard=${Math.floor(threshold * MESSAGE_COUNT_COMPACTION_MIN_TOKEN_RATIO)}`,
+      )
+      return false
+    }
     logForDebugging(
       `autocompact: skipping token threshold check (forced by ${forceReason})`,
     )
     return true
   }
-
-  const tokenCount = tokenCountWithEstimation(messages) - snipTokensFreed
-  const threshold = getAutoCompactThreshold(model)
-  const effectiveWindow = getEffectiveContextWindowSize(model)
 
   logForDebugging(
     `autocompact: tokens=${tokenCount} threshold=${threshold} effectiveWindow=${effectiveWindow}${snipTokensFreed > 0 ? ` snipFreed=${snipTokensFreed}` : ''}`,
@@ -375,19 +494,45 @@ export async function autoCompactIfNeeded(
   lastFailureAtMs?: number
   circuitBreakerActive?: boolean
   circuitBreakerTripped?: boolean
+  // The message-count trigger was intentionally deferred by a compaction
+  // guard, so the configurable threshold must not become a blocking limit.
+  // The built-in hard cap is excluded from this signal.
+  messageCountCompactionDeferred?: boolean
 }> {
   const model = toolUseContext.options.mainLoopModel
   // Force compaction if a pressure/count signal set forceReason.
   // Intentionally consume the caller-owned flag in place so the same tracking
   // object cannot force multiple compaction cycles in one query loop pass.
-  // Forced safety compaction bypasses user-disable gates while preserving
-  // recursion/context-collapse guards.
+  // Message-count and provider-overflow bypass user-disable gates; memory
+  // pressure does not. All forced paths preserve recursion/collapse guards.
   const forcedBy = tracking?.forceReason
+  const forcedByHardCap = tracking?.hardCapForced === true
+  const messageCountDeferral =
+    forcedBy === 'message-count' && !forcedByHardCap
+      ? { messageCountCompactionDeferred: true }
+      : {}
   if (tracking?.forceReason) {
     tracking.forceReason = undefined
   }
+  if (tracking?.hardCapForced) {
+    tracking.hardCapForced = undefined
+  }
   if (!forcedBy && isEnvTruthy(process.env.DISABLE_COMPACT)) {
     return { wasCompacted: false }
+  }
+  // A successful compaction replaces the transcript with a small tail. Require
+  // a few completed turns before another proactive compaction can fire, so a
+  // low-usage session cannot loop compact → refill → compact (#2303).
+  // Provider-confirmed overflow is a genuine error and is exempt.
+  if (
+    forcedBy !== 'context-overflow' &&
+    tracking?.compacted === true &&
+    tracking.turnCounter < MIN_TURNS_BETWEEN_AUTOCOMPACTS
+  ) {
+    logForDebugging(
+      `autocompact: deferred — ${tracking.turnCounter} turn(s) since last compaction`,
+    )
+    return { wasCompacted: false, ...messageCountDeferral }
   }
   const shouldCompact = await shouldAutoCompact(
     messages,
@@ -395,18 +540,42 @@ export async function autoCompactIfNeeded(
     querySource,
     snipTokensFreed,
     forcedBy,
+    forcedByHardCap,
   )
 
   if (!shouldCompact) {
+    const hasBreakerHistory =
+      (tracking?.consecutiveFailures ?? 0) > 0 ||
+      tracking?.nextRetryAtMs !== undefined
+    if (hasBreakerHistory && hasUnknownContextWindow(model)) {
+      // A fallback context window cannot prove that the previous overflow
+      // failure has recovered. Keep its retry history for the next provider-
+      // confirmed overflow instead of clearing it as restored headroom.
+      // A fallback context window cannot prove that the previous overflow
+      // failure has recovered. Keep its retry history for the next provider-
+      // confirmed overflow instead of clearing it as restored headroom. The
+      // breaker flags stay false because this branch does not itself stop
+      // requests; only a provider-confirmed overflow trips the breaker.
+      return {
+        wasCompacted: false,
+        consecutiveFailures: tracking?.consecutiveFailures,
+        nextRetryAtMs: tracking?.nextRetryAtMs,
+        lastFailureAtMs: tracking?.lastFailureAtMs,
+        circuitBreakerActive: false,
+        circuitBreakerTripped: false,
+        ...messageCountDeferral,
+      }
+    }
     if ((tracking?.consecutiveFailures ?? 0) > 0 || tracking?.nextRetryAtMs) {
       return {
         wasCompacted: false,
         consecutiveFailures: 0,
         circuitBreakerActive: false,
         circuitBreakerTripped: false,
+        ...messageCountDeferral,
       }
     }
-    return { wasCompacted: false }
+    return { wasCompacted: false, ...messageCountDeferral }
   }
 
   const now = Date.now()
@@ -451,9 +620,12 @@ export async function autoCompactIfNeeded(
     const systemMessages = messages.filter(m => m.message?.role === 'system')
     const nonSystemMessages = messages.filter(m => m.message?.role !== 'system')
     
+    // Config may be hand-edited; normalizeCompactTailTurns is the single
+    // rule (shared with the /config UI) — a stray `0.5` must not floor to a
+    // zero-message tail, and invalid values fall back to the default.
     const pruned = pruneByRelevance(nonSystemMessages, {
       targetTokens: availableSpace,
-      preserveRecent: 3,
+      preserveRecent: normalizeCompactTailTurns(getGlobalConfig().compactTailTurns),
       preserveTools: true,
       preserveErrors: true,
     })
@@ -483,7 +655,11 @@ export async function autoCompactIfNeeded(
     toolUseContext.agentId,
     recompactionInfo.autoCompactThreshold,
   )
+  // Not forced means shouldAutoCompact passed the token-threshold check.
+  const autoCompactReason = forcedBy ?? 'token-threshold'
   if (sessionMemoryResult) {
+    sessionMemoryResult.boundaryMarker.compactMetadata.autoCompactReason =
+      autoCompactReason
     // Reset lastSummarizedMessageId since session memory compaction prunes messages
     // and the old message UUID will no longer exist after the REPL replaces messages
     setLastSummarizedMessageId(undefined)
@@ -513,6 +689,8 @@ export async function autoCompactIfNeeded(
       true, // isAutoCompact
       recompactionInfo,
     )
+    compactionResult.boundaryMarker.compactMetadata.autoCompactReason =
+      autoCompactReason
 
     // Reset lastSummarizedMessageId since legacy compaction replaces all messages
     // and the old message UUID will no longer exist in the new messages array

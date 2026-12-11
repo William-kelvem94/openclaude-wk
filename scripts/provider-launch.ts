@@ -1,5 +1,6 @@
 // @ts-nocheck
-import { spawn } from 'node:child_process'
+// Mirror legacy CLAUDE_* env names before provider env is read.
+import '../src/utils/envRebrandBootstrap.ts'
 import {
   resolveCodexApiCredentials,
 } from '../src/services/api/providerConfig.js'
@@ -15,6 +16,10 @@ import {
   type ProfileFile,
   type ProviderProfile,
 } from '../src/utils/providerProfile.ts'
+import {
+  getRouteCredentialValue,
+  resolveActiveRouteIdFromEnv,
+} from '../src/integrations/routeMetadata.ts'
 import {
   getAtomicChatChatBaseUrl,
   getOllamaChatBaseUrl,
@@ -56,17 +61,10 @@ function parseLaunchOptions(argv: string[]): LaunchOptions {
       continue
     }
 
-    if (arg.startsWith('--')) {
-      passthroughArgs.push(arg)
-      continue
-    }
-
-    if (requestedProfile === 'auto') {
-      requestedProfile = null
-      break
-    }
-
-    passthroughArgs.push(arg)
+    // The first CLI argument ends launcher-option parsing. In particular,
+    // option values and prompts may themselves look like provider names.
+    passthroughArgs.push(...argv.slice(arg === '--' ? i + 1 : i))
+    break
   }
 
   return {
@@ -94,30 +92,29 @@ async function resolveAtomicChatDefaultModel(): Promise<string | null> {
   return models[0] ?? null
 }
 
-function runCommand(command: string, env: NodeJS.ProcessEnv): Promise<number> {
-  return runProcess(command, [], env)
-}
-
-function runProcess(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
-  return new Promise(resolve => {
-    const child = spawn(command, args, {
+export async function runProcess(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+  try {
+    const child = Bun.spawn([command, ...args], {
       cwd: process.cwd(),
       env,
-      stdio: 'inherit',
+      stdin: 'inherit',
+      stdout: 'inherit',
+      stderr: 'inherit',
     })
-
-    child.on('close', code => resolve(code ?? 1))
-    child.on('error', () => resolve(1))
-  })
+    await child.exited
+    return child.signalCode ? 1 : child.exitCode ?? 1
+  } catch {
+    return 1
+  }
 }
 
 function applyFastFlags(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  env.CLAUDE_CODE_SIMPLE ??= '1'
-  env.CLAUDE_CODE_DISABLE_THINKING ??= '1'
+  env.OPENCLAUDE_SIMPLE ??= '1'
+  env.OPENCLAUDE_DISABLE_THINKING ??= '1'
   env.DISABLE_INTERLEAVED_THINKING ??= '1'
   env.DISABLE_AUTO_COMPACT ??= '1'
-  env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ??= '1'
-  env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS ??= '1'
+  env.OPENCLAUDE_DISABLE_AUTO_MEMORY ??= '1'
+  env.OPENCLAUDE_DISABLE_BACKGROUND_TASKS ??= '1'
   return env
 }
 
@@ -156,7 +153,22 @@ function hasUsableGeminiLaunchAuth(env: NodeJS.ProcessEnv): boolean {
 export function hasUsableOpenAILaunchCredential(
   env: NodeJS.ProcessEnv,
 ): boolean {
-  return resolveOpenAICredentialEnvState(env).configured
+  return getOpenAILaunchCredentialError(env) === null
+}
+
+export function getOpenAILaunchCredentialError(
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (resolveActiveRouteIdFromEnv(env) === 'commandcode') {
+    if (getRouteCredentialValue('commandcode', env)) {
+      return null
+    }
+    return 'CMD_API_KEY is required for the Command Code route (fallbacks: COMMANDCODE_API_KEY or COMMAND_CODE_API_KEY) and cannot include placeholder values such as SUA_CHAVE. Set one of those environment variables, rerun the launcher, then use /provider to save the Command Code profile.'
+  }
+  if (resolveOpenAICredentialEnvState(env).configured) {
+    return null
+  }
+  return 'OPENAI_API_KEYS or OPENAI_API_KEY is required for openai profile and cannot include SUA_CHAVE. Run: bun run profile:init -- --provider openai --api-key <key>'
 }
 
 async function main(): Promise<void> {
@@ -234,10 +246,10 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
-  if (profile === 'openai' && !hasUsableOpenAILaunchCredential(env)) {
-    console.error(
-      'OPENAI_API_KEYS or OPENAI_API_KEY is required for openai profile and cannot include SUA_CHAVE. Run: bun run profile:init -- --provider openai --api-key <key>',
-    )
+  const openAICredentialError =
+    profile === 'openai' ? getOpenAILaunchCredentialError(env) : null
+  if (openAICredentialError) {
+    console.error(openAICredentialError)
     process.exit(1)
   }
 

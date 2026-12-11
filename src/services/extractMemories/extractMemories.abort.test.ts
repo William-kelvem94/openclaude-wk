@@ -26,7 +26,7 @@ type ForkCall = {
   abortController?: AbortController
 }
 
-function createContext(messageUuids: string | string[]): any {
+function createContext(messageUuids: string | string[]) {
   const uuids = Array.isArray(messageUuids) ? messageUuids : [messageUuids]
   return {
     messages: uuids.map(messageUuid => ({
@@ -39,7 +39,65 @@ function createContext(messageUuids: string | string[]): any {
     userContext: {},
     systemContext: {},
     toolUseContext: {},
-  }
+  } as unknown as Parameters<typeof realForkedAgent.createCacheSafeParams>[0]
+}
+
+function registerExtractMemoriesStubs({
+  runForkedAgent,
+  debugLog,
+  events,
+}: {
+  runForkedAgent: ReturnType<typeof mock>
+  debugLog: ReturnType<typeof mock<(message: string) => void>>
+  events: string[]
+}) {
+  mock.module('../../bootstrap/state.js', () => ({
+    ...realBootstrapState,
+    getIsRemoteMode: () => false,
+  }))
+  mock.module('../../memdir/memoryScan.js', () => ({
+    ...realMemoryScan,
+    formatMemoryManifest: () => 'No memories yet.',
+    scanMemoryFiles: async () => [],
+  }))
+  mock.module('../../memdir/paths.js', () => ({
+    ...realPaths,
+    getAutoMemPath: () => '/tmp/memory-extraction-test',
+    isAutoMemoryEnabled: () => true,
+    isAutoMemPath: () => false,
+  }))
+  mock.module('../../utils/governancePolicy.js', () => ({
+    ...realGovernance,
+    isMemoryWriteApprovalRequired: () => false,
+  }))
+  mock.module('../../utils/debug.js', () => ({
+    ...realDebug,
+    logForDebugging: debugLog,
+  }))
+  mock.module('../../utils/forkedAgent.js', () => ({
+    ...realForkedAgent,
+    createCacheSafeParams: (context: Parameters<typeof realForkedAgent.createCacheSafeParams>[0]) => ({
+      systemPrompt: context.systemPrompt,
+      userContext: context.userContext,
+      systemContext: context.systemContext,
+      toolUseContext: context.toolUseContext,
+      forkContextMessages: context.messages,
+    }),
+    runForkedAgent,
+  }))
+  mock.module('../analytics/growthbook.js', () => ({
+    ...realGrowthbook,
+    getFeatureValue_CACHED_MAY_BE_STALE: (
+      key: string,
+      defaultValue: unknown,
+    ) => (key === 'tengu_passport_quail' ? true : defaultValue),
+  }))
+  mock.module('../analytics/index.js', () => ({
+    ...realAnalytics,
+    logEvent: (name: string) => {
+      events.push(name)
+    },
+  }))
 }
 
 describe('extractMemories cancellation', () => {
@@ -67,7 +125,7 @@ describe('extractMemories cancellation', () => {
     const debugLog = mock((_message: string) => {})
     const events: string[] = []
     const forkCalls: ForkCall[] = []
-    const runForkedAgent = mock(({ overrides }: any) => {
+    const runForkedAgent = mock(({ overrides }: Parameters<typeof realForkedAgent.runForkedAgent>[0]) => {
       const abortController = overrides?.abortController as
         | AbortController
         | undefined
@@ -94,53 +152,7 @@ describe('extractMemories cancellation', () => {
       })
     })
 
-    mock.module('../../bootstrap/state.js', () => ({
-      ...realBootstrapState,
-      getIsRemoteMode: () => false,
-    }))
-    mock.module('../../memdir/memoryScan.js', () => ({
-      ...realMemoryScan,
-      formatMemoryManifest: () => 'No memories yet.',
-      scanMemoryFiles: async () => [],
-    }))
-    mock.module('../../memdir/paths.js', () => ({
-      ...realPaths,
-      getAutoMemPath: () => '/tmp/memory-extraction-test',
-      isAutoMemoryEnabled: () => true,
-      isAutoMemPath: () => false,
-    }))
-    mock.module('../../utils/governancePolicy.js', () => ({
-      ...realGovernance,
-      isMemoryWriteApprovalRequired: () => false,
-    }))
-    mock.module('../../utils/debug.js', () => ({
-      ...realDebug,
-      logForDebugging: debugLog,
-    }))
-    mock.module('../../utils/forkedAgent.js', () => ({
-      ...realForkedAgent,
-      createCacheSafeParams: (context: any) => ({
-        systemPrompt: context.systemPrompt,
-        userContext: context.userContext,
-        systemContext: context.systemContext,
-        toolUseContext: context.toolUseContext,
-        forkContextMessages: context.messages,
-      }),
-      runForkedAgent,
-    }))
-    mock.module('../analytics/growthbook.js', () => ({
-      ...realGrowthbook,
-      getFeatureValue_CACHED_MAY_BE_STALE: (
-        key: string,
-        defaultValue: unknown,
-      ) => (key === 'tengu_passport_quail' ? true : defaultValue),
-    }))
-    mock.module('../analytics/index.js', () => ({
-      ...realAnalytics,
-      logEvent: (name: string) => {
-        events.push(name)
-      },
-    }))
+    registerExtractMemoriesStubs({ runForkedAgent, debugLog, events })
 
     const { executeExtractMemories, initExtractMemories } = await import(
       `./extractMemories.js?ts=${Date.now()}-${Math.random()}`
@@ -175,7 +187,7 @@ describe('extractMemories cancellation', () => {
     const debugLog = mock((_message: string) => {})
     const events: string[] = []
     const forkCalls: ForkCall[] = []
-    const runForkedAgent = mock(({ overrides }: any) => {
+    const runForkedAgent = mock(({ overrides }: Parameters<typeof realForkedAgent.runForkedAgent>[0]) => {
       const abortController = overrides?.abortController as
         | AbortController
         | undefined
@@ -202,53 +214,7 @@ describe('extractMemories cancellation', () => {
       })
     })
 
-    mock.module('../../bootstrap/state.js', () => ({
-      ...realBootstrapState,
-      getIsRemoteMode: () => false,
-    }))
-    mock.module('../../memdir/memoryScan.js', () => ({
-      ...realMemoryScan,
-      formatMemoryManifest: () => 'No memories yet.',
-      scanMemoryFiles: async () => [],
-    }))
-    mock.module('../../memdir/paths.js', () => ({
-      ...realPaths,
-      getAutoMemPath: () => '/tmp/memory-extraction-test',
-      isAutoMemoryEnabled: () => true,
-      isAutoMemPath: () => false,
-    }))
-    mock.module('../../utils/governancePolicy.js', () => ({
-      ...realGovernance,
-      isMemoryWriteApprovalRequired: () => false,
-    }))
-    mock.module('../../utils/debug.js', () => ({
-      ...realDebug,
-      logForDebugging: debugLog,
-    }))
-    mock.module('../../utils/forkedAgent.js', () => ({
-      ...realForkedAgent,
-      createCacheSafeParams: (context: any) => ({
-        systemPrompt: context.systemPrompt,
-        userContext: context.userContext,
-        systemContext: context.systemContext,
-        toolUseContext: context.toolUseContext,
-        forkContextMessages: context.messages,
-      }),
-      runForkedAgent,
-    }))
-    mock.module('../analytics/growthbook.js', () => ({
-      ...realGrowthbook,
-      getFeatureValue_CACHED_MAY_BE_STALE: (
-        key: string,
-        defaultValue: unknown,
-      ) => (key === 'tengu_passport_quail' ? true : defaultValue),
-    }))
-    mock.module('../analytics/index.js', () => ({
-      ...realAnalytics,
-      logEvent: (name: string) => {
-        events.push(name)
-      },
-    }))
+    registerExtractMemoriesStubs({ runForkedAgent, debugLog, events })
 
     const { executeExtractMemories, initExtractMemories } = await import(
       `./extractMemories.js?ts=${Date.now()}-${Math.random()}`
@@ -287,7 +253,7 @@ describe('extractMemories cancellation', () => {
         cache_read_input_tokens: 0,
       },
     }
-    const runForkedAgent = mock(({ overrides, promptMessages }: any) => {
+    const runForkedAgent = mock(({ overrides, promptMessages }: Parameters<typeof realForkedAgent.runForkedAgent>[0]) => {
       const abortController = overrides?.abortController as
         | AbortController
         | undefined
@@ -307,53 +273,7 @@ describe('extractMemories cancellation', () => {
       })
     })
 
-    mock.module('../../bootstrap/state.js', () => ({
-      ...realBootstrapState,
-      getIsRemoteMode: () => false,
-    }))
-    mock.module('../../memdir/memoryScan.js', () => ({
-      ...realMemoryScan,
-      formatMemoryManifest: () => 'No memories yet.',
-      scanMemoryFiles: async () => [],
-    }))
-    mock.module('../../memdir/paths.js', () => ({
-      ...realPaths,
-      getAutoMemPath: () => '/tmp/memory-extraction-test',
-      isAutoMemoryEnabled: () => true,
-      isAutoMemPath: () => false,
-    }))
-    mock.module('../../utils/governancePolicy.js', () => ({
-      ...realGovernance,
-      isMemoryWriteApprovalRequired: () => false,
-    }))
-    mock.module('../../utils/debug.js', () => ({
-      ...realDebug,
-      logForDebugging: debugLog,
-    }))
-    mock.module('../../utils/forkedAgent.js', () => ({
-      ...realForkedAgent,
-      createCacheSafeParams: (context: any) => ({
-        systemPrompt: context.systemPrompt,
-        userContext: context.userContext,
-        systemContext: context.systemContext,
-        toolUseContext: context.toolUseContext,
-        forkContextMessages: context.messages,
-      }),
-      runForkedAgent,
-    }))
-    mock.module('../analytics/growthbook.js', () => ({
-      ...realGrowthbook,
-      getFeatureValue_CACHED_MAY_BE_STALE: (
-        key: string,
-        defaultValue: unknown,
-      ) => (key === 'tengu_passport_quail' ? true : defaultValue),
-    }))
-    mock.module('../analytics/index.js', () => ({
-      ...realAnalytics,
-      logEvent: (name: string) => {
-        events.push(name)
-      },
-    }))
+    registerExtractMemoriesStubs({ runForkedAgent, debugLog, events })
 
     const { executeExtractMemories, initExtractMemories } = await import(
       `./extractMemories.js?ts=${Date.now()}-${Math.random()}`

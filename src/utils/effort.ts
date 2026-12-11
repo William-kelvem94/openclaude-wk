@@ -4,9 +4,10 @@ import { getInitialSettings } from './settings/settings.js'
 import { isProSubscriber, isMaxSubscriber, isTeamSubscriber } from './auth.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { getAPIProvider } from './model/providers.js'
+import { isClaude5ModelId } from './model/modelIdMatch.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
 import { getAntModelOverrideConfig, resolveAntModel } from './model/antModels.js'
-import { supportsCodexReasoningEffort } from '../services/api/providerConfig.js'
+import { baseUrlSupportsResponsesAutoRoute, supportsCodexReasoningEffort } from '../services/api/providerConfig.js'
 import {
   ensureIntegrationsLoaded,
   getCatalogEntriesForRoute,
@@ -33,6 +34,7 @@ export const EFFORT_LEVELS = [
   'high',
   'xhigh',
   'max',
+  'ultracode',
 ] as const satisfies readonly EffortLevel[]
 
 export const OPENAI_EFFORT_LEVELS = [
@@ -43,6 +45,9 @@ export const OPENAI_EFFORT_LEVELS = [
 ] as const
 
 export type OpenAIEffortLevel = typeof OPENAI_EFFORT_LEVELS[number]
+// OpenAI-compatible shims also serve providers such as Kimi that accept the
+// provider-specific `max` value in the same `reasoning_effort` wire field.
+export type OpenAIShimEffortLevel = OpenAIEffortLevel | 'max'
 export type EffortValue = EffortLevel | number
 
 export type ReasoningControlResolution = {
@@ -52,6 +57,7 @@ export type ReasoningControlResolution = {
   levels: EffortLevel[]
   defaultLevel?: EffortValue
   wireFormat?: ReasoningWireFormat
+  disableFormat?: ReasoningControlMetadata['disableFormat']
   source: 'metadata' | 'capability' | 'compat' | 'legacy' | 'none'
 }
 
@@ -70,12 +76,19 @@ type OpenAIShimReasoningSupportContext = {
   useRuntimeFallback?: boolean
 }
 
+type ReasoningCompatibilityOverrides = {
+  thinkingRequestFormat?: OpenAIShimThinkingRequestFormat
+  removeBodyFields?: string[]
+}
+
 export type ReasoningControlContext = OpenAIShimReasoningSupportContext & {
   apiProvider?: ReturnType<typeof getAPIProvider>
   supportsCodexReasoningEffort?: boolean | ((model: string) => boolean)
   catalogEntries?: readonly ModelCatalogEntry[]
   modelDescriptors?: Readonly<Record<string, Pick<ModelDescriptor, 'capabilities' | 'reasoning'>>>
   openaiShimConfig?: Partial<OpenAIShimTransportConfig>
+  baseUrl?: string
+  processEnv?: NodeJS.ProcessEnv
 }
 
 const DEFAULT_REASONING_LEVELS: EffortLevel[] = ['low', 'medium', 'high']
@@ -194,15 +207,17 @@ function normalizeReasoningThinkingType(
 }
 
 function normalizeDeepSeekReasoningEffort(
-  effort: 'low' | 'medium' | 'high' | 'xhigh',
+  effort: OpenAIShimEffortLevel,
 ): 'high' | 'max' {
-  return effort === 'xhigh' ? 'max' : 'high'
+  return effort === 'xhigh' || effort === 'max' ? 'max' : 'high'
 }
 
 function normalizeZaiReasoningEffort(
-  effort: 'low' | 'medium' | 'high' | 'xhigh',
-): 'high' | 'max' {
-  return effort === 'xhigh' ? 'max' : 'high'
+  effort: OpenAIShimEffortLevel,
+  supportsLowEffort = false,
+): 'low' | 'high' | 'max' {
+  if (supportsLowEffort && effort === 'low') return 'low'
+  return effort === 'xhigh' || effort === 'max' ? 'max' : 'high'
 }
 
 function resolveCompatibilityWireFormat(
@@ -210,6 +225,7 @@ function resolveCompatibilityWireFormat(
   thinkingRequestFormat?: OpenAIShimThinkingRequestFormat,
   routeIdOverride?: string | null,
   useRuntimeFallback = true,
+  processEnv: NodeJS.ProcessEnv = process.env,
 ): ReasoningWireFormat | undefined {
   if (thinkingRequestFormat === 'deepseek-compatible') {
     return 'deepseek_compatible'
@@ -224,7 +240,7 @@ function resolveCompatibilityWireFormat(
   const routeId = routeIdOverride !== undefined
     ? routeIdOverride
     : useRuntimeFallback
-    ? resolveActiveRouteIdFromEnv(process.env)
+    ? resolveActiveRouteIdFromEnv(processEnv)
     : undefined
   if (!routeId || routeId === 'anthropic' || routeId === 'openai') {
     return undefined
@@ -245,9 +261,10 @@ function resolveCompatibilityReasoningControl(
   context?: ReasoningControlContext,
 ): ReasoningControlResolution | undefined {
   const useRuntimeFallback = context?.useRuntimeFallback ?? true
+  const processEnv = context?.processEnv ?? process.env
   const runtimeShimConfig = context?.openaiShimConfig ?? (useRuntimeFallback && thinkingRequestFormat === undefined && removeBodyFields === undefined
     ? resolveOpenAIShimRuntimeContext({
-      processEnv: process.env,
+      processEnv,
       model,
     }).openaiShimConfig
     : undefined)
@@ -255,20 +272,29 @@ function resolveCompatibilityReasoningControl(
     thinkingRequestFormat ?? runtimeShimConfig?.thinkingRequestFormat
   const resolvedRemoveBodyFields =
     removeBodyFields ?? runtimeShimConfig?.removeBodyFields
+  if (
+    resolvedThinkingRequestFormat === 'none' ||
+    resolvedRemoveBodyFields?.includes('reasoning_effort')
+  ) {
+    return {
+      supportsReasoning: false,
+      controllable: false,
+      levels: [],
+      source: 'compat',
+    }
+  }
   const wireFormat = resolveCompatibilityWireFormat(
     model,
     resolvedThinkingRequestFormat,
     context?.routeId,
     useRuntimeFallback,
+    processEnv,
   )
   if (!wireFormat) {
     return undefined
   }
 
   if (wireFormat === 'deepseek_compatible') {
-    if (resolvedRemoveBodyFields?.includes('reasoning_effort')) {
-      return undefined
-    }
     return {
       supportsReasoning: true,
       controllable: true,
@@ -281,9 +307,7 @@ function resolveCompatibilityReasoningControl(
   }
 
   if (wireFormat === 'zai_compatible') {
-    const reasoningEffortStripped =
-      resolvedRemoveBodyFields?.includes('reasoning_effort') === true
-    const levels: EffortLevel[] = supportsZaiReasoningEffort(model) && !reasoningEffortStripped
+    const levels: EffortLevel[] = supportsZaiReasoningEffort(model)
       ? ['high', 'xhigh']
       : ['high']
     return {
@@ -307,25 +331,45 @@ function resolveCatalogReasoningMetadata(
   capabilities?: CapabilityFlags
   reasoning?: ReasoningControlMetadata
 } | undefined {
+  const processEnv = context?.processEnv ?? process.env
   const routeId = context?.routeId !== undefined
     ? context.routeId
     : context?.useRuntimeFallback === false
     ? undefined
-    : resolveActiveRouteIdFromEnv(process.env)
+    : resolveActiveRouteIdFromEnv(processEnv)
   if (!routeId || routeId === 'anthropic') {
     return undefined
   }
 
   ensureIntegrationsLoaded()
   const normalizedModel = model.trim().split('?', 1)[0]!.trim().toLowerCase()
-  const entries = context?.catalogEntries ?? getCatalogEntriesForRoute(routeId)
-  const entry = entries.find(catalogEntry =>
+  const matchesModel = (catalogEntry: ModelCatalogEntry): boolean =>
     catalogEntry.apiName.trim().toLowerCase() === normalizedModel ||
     catalogEntry.id.trim().toLowerCase() === normalizedModel ||
     (catalogEntry.aliases ?? []).some(alias =>
       alias.trim().split('?', 1)[0]?.trim().toLowerCase() === normalizedModel,
-    ),
-  )
+    )
+
+  const entries = context?.catalogEntries ?? getCatalogEntriesForRoute(routeId)
+  let entry = entries.find(matchesModel)
+  const fallbackBaseUrl =
+    context?.baseUrl ?? processEnv.OPENAI_BASE_URL ?? processEnv.OPENAI_API_BASE
+  if (
+    !entry &&
+    routeId === 'custom' &&
+    baseUrlSupportsResponsesAutoRoute(fallbackBaseUrl, context?.processEnv ?? process.env)
+  ) {
+    // Azure and regional/first-party OpenAI surfaces resolve to route 'custom'
+    // (their host is not a registered route; see resolveActiveRouteIdFromEnv),
+    // whose catalog is empty. Consult the openai vendor catalog by model name so
+    // reasoning models (gpt-5.6) carry their advertised metadata (default 'high',
+    // xhigh). Gate on baseUrlSupportsResponsesAutoRoute so this only fires on the
+    // same verified OpenAI/Azure surfaces the Responses auto-route uses, NOT
+    // arbitrary OpenAI-compatible gateways that also resolve to route 'custom' —
+    // those keep their pre-PR chat_completions behavior with no injected
+    // reasoning_effort default.
+    entry = getCatalogEntriesForRoute('openai').find(matchesModel)
+  }
 
   if (!entry) {
     return undefined
@@ -383,8 +427,86 @@ function resolveMetadataReasoningControl(
     levels,
     defaultLevel: normalizeReasoningDefaultLevel(reasoning.defaultLevel, levels),
     wireFormat,
+    disableFormat: reasoning.disableFormat,
     source: 'metadata',
   }
+}
+
+function resolveConfigured3PReasoningControl(
+  model: string,
+  context?: ReasoningControlContext,
+): ReasoningControlResolution | undefined {
+  const apiProvider = getReasoningApiProvider(context)
+  if (get3PModelCapabilityOverride(model, 'effort', apiProvider) !== true) {
+    return undefined
+  }
+
+  const levels: EffortLevel[] = ['low', 'medium', 'high']
+  if (
+    get3PModelCapabilityOverride(model, 'xhigh_effort', apiProvider) === true
+  ) {
+    levels.push('xhigh')
+  }
+  if (
+    get3PModelCapabilityOverride(model, 'max_effort', apiProvider) === true
+  ) {
+    levels.push('max')
+  }
+
+  return {
+    supportsReasoning: true,
+    controllable: true,
+    mode: 'levels',
+    levels,
+    defaultLevel: getLegacyDefaultEffortForModel(model, context),
+    wireFormat: 'reasoning_effort',
+    source: 'capability',
+  }
+}
+
+type NativeLegacyEffortTransport = 'anthropic' | 'gemini'
+
+function resolveNativeLegacyEffortTransport(
+  model: string,
+  context?: ReasoningControlContext,
+): NativeLegacyEffortTransport | undefined {
+  const useRuntimeFallback = context?.useRuntimeFallback ?? true
+  const runtimeShimConfig = context?.openaiShimConfig ?? (
+    useRuntimeFallback
+      ? resolveOpenAIShimRuntimeContext({
+        processEnv: context?.processEnv ?? process.env,
+        baseUrl: context?.baseUrl,
+        model,
+      }).openaiShimConfig
+      : undefined
+  )
+  const endpointPath = runtimeShimConfig?.endpointPath
+  if (endpointPath === '/messages') return 'anthropic'
+  if (endpointPath?.startsWith('/models/gemini-')) return 'gemini'
+
+  const apiProvider = getReasoningApiProvider(context)
+  if (
+    apiProvider === 'firstParty' ||
+    apiProvider === 'bedrock' ||
+    apiProvider === 'vertex' ||
+    apiProvider === 'foundry' ||
+    apiProvider === 'github'
+  ) {
+    return 'anthropic'
+  }
+  return apiProvider === 'gemini' ? 'gemini' : undefined
+}
+
+function modelMatchesNativeLegacyTransport(
+  model: string,
+  transport: NativeLegacyEffortTransport | undefined,
+): boolean {
+  const normalized = model.toLowerCase()
+  return transport === 'anthropic'
+    ? normalized.includes('haiku') ||
+      normalized.includes('sonnet') ||
+      normalized.includes('opus')
+    : transport === 'gemini' && normalized.includes('gemini-')
 }
 
 function legacyModelSupportsEffort(
@@ -392,16 +514,21 @@ function legacyModelSupportsEffort(
   context?: ReasoningControlContext,
 ): boolean {
   const m = model.toLowerCase()
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)) {
-    return true
-  }
-  const supported3P = get3PModelCapabilityOverride(model, 'effort')
+  const supported3P = get3PModelCapabilityOverride(
+    model,
+    'effort',
+    getReasoningApiProvider(context),
+  )
   if (supported3P !== undefined) {
     return supported3P
   }
-  if (modelUsesOpenAIEffort(model, context) && modelSupportsCodexReasoningEffort(model, context)) {
+  if (
+    modelUsesOpenAIEffort(model, context) &&
+    modelSupportsCodexReasoningEffort(model, context)
+  ) {
     return true
   }
+  const nativeTransport = resolveNativeLegacyEffortTransport(model, context)
   // Claude 4 models that support effort. Mirrors the Anthropic /messages
   // shim's isAdaptive || isOpus45 set (openaiShim.ts:2292-2297) — only
   // these models serialize low/medium as anthropicBody.effort. Older
@@ -409,18 +536,35 @@ function legacyModelSupportsEffort(
   // high/max, so advertising effort for them would silently drop
   // low/medium on the wire. The substring match also covers prefix
   // variations (e.g. `claude-opus-4-7`, `opencode-claude-opus-4-8`).
-  if (m.includes('opus-4-5') || m.includes('opus-4-6') ||
+  if (
+    nativeTransport === 'anthropic' &&
+    (isClaude5ModelId(m) ||
+      m.includes('opus-4-5') || m.includes('opus-4-6') ||
       m.includes('opus-4-7') || m.includes('opus-4-8') ||
-      m.includes('sonnet-4-6')) {
+      m.includes('sonnet-4-6'))
+  ) {
     return true
   }
   // OpenCode Gemini models that support thinking via /models/gemini-* endpoint
-  if (m.includes('gemini-3')) {
+  if (nativeTransport === 'gemini' && m.includes('gemini-3')) {
     return true
   }
-  // Exclude any other known legacy models (haiku, older opus/sonnet variants)
-  if (m.includes('haiku') || m.includes('sonnet') || m.includes('opus')) {
+  // Native model names need an authorized native transport before force-enable
+  // or provider defaults may add an incompatible field to a generic shim.
+  if (
+    m.includes('haiku') ||
+    m.includes('sonnet') ||
+    m.includes('opus') ||
+    m.includes('gemini-')
+  ) {
     return false
+  }
+  if (
+    isEnvTruthy(
+      (context?.processEnv ?? process.env).OPENCLAUDE_ALWAYS_ENABLE_EFFORT,
+    )
+  ) {
+    return true
   }
 
   // IMPORTANT: Do not change the default effort support without notifying
@@ -460,15 +604,40 @@ function resolveLegacyReasoningControl(
 export function resolveModelReasoningControl(
   model: string,
   context?: ReasoningControlContext,
+  compatibilityOverrides?: ReasoningCompatibilityOverrides,
 ): ReasoningControlResolution {
   const metadata = resolveMetadataReasoningControl(model, context)
-  if (metadata?.source === 'metadata') {
+  const compatibility = resolveCompatibilityReasoningControl(
+    model,
+    compatibilityOverrides?.thinkingRequestFormat,
+    compatibilityOverrides?.removeBodyFields,
+    context,
+  )
+  if (compatibility && !compatibility.controllable) {
+    return compatibility
+  }
+  if (metadata?.source === 'metadata' || metadata?.supportsReasoning === false) {
     return metadata
   }
 
-  const compatibility = resolveCompatibilityReasoningControl(model, undefined, undefined, context)
   if (compatibility) {
     return compatibility
+  }
+
+  const configured3P = resolveConfigured3PReasoningControl(model, context)
+  if (configured3P) {
+    return configured3P
+  }
+
+  const nativeTransport = resolveNativeLegacyEffortTransport(model, context)
+  if (
+    metadata?.source === 'capability' &&
+    modelMatchesNativeLegacyTransport(model, nativeTransport)
+  ) {
+    const nativeLegacy = resolveLegacyReasoningControl(model, context)
+    if (nativeLegacy.controllable) {
+      return nativeLegacy
+    }
   }
 
   if (metadata) {
@@ -480,13 +649,6 @@ export function resolveModelReasoningControl(
 
 // @[MODEL LAUNCH]: Add the new model to the allowlist if it supports the effort parameter.
 export function modelSupportsEffort(model: string, context?: ReasoningControlContext): boolean {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)) {
-    return true
-  }
-  const supported3P = get3PModelCapabilityOverride(model, 'effort')
-  if (supported3P !== undefined) {
-    return supported3P
-  }
   return resolveModelReasoningControl(model, context).controllable
 }
 
@@ -496,75 +658,27 @@ export function modelSupportsShimReasoningEffort(
   removeBodyFields?: string[],
   context?: ReasoningControlContext,
 ): boolean {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)) {
-    return true
-  }
-  const supported3P = get3PModelCapabilityOverride(model, 'effort')
-  if (supported3P !== undefined) {
-    return supported3P
-  }
-
-  const metadata = resolveMetadataReasoningControl(
+  const control = resolveModelReasoningControl(
     model,
     context,
+    { thinkingRequestFormat, removeBodyFields },
   )
-  if (metadata?.source === 'metadata') {
-    return Boolean(metadata.controllable && metadataWireFormatSupportsEffort(metadata.wireFormat))
-  }
-
-  const compatibility = resolveCompatibilityReasoningControl(
-    model,
-    thinkingRequestFormat,
-    removeBodyFields,
-    context,
-  )
-  if (compatibility) {
-    return compatibility.controllable
-  }
-
-  if (
-    context?.routeId &&
-    (context.routeId === 'openai' || context.routeId === 'codex') &&
-    !removeBodyFields?.includes('reasoning_effort')
-  ) {
-    return modelSupportsCodexReasoningEffort(model, context)
-  }
-
-  if (context?.useRuntimeFallback === false) {
-    if (
-      context.routeId == null &&
-      thinkingRequestFormat === undefined &&
-      !removeBodyFields?.includes('reasoning_effort')
-    ) {
-      return resolveLegacyReasoningControl(model, context).controllable
-    }
-    return false
-  }
-
-  const control = metadata ?? resolveLegacyReasoningControl(model, context)
   return Boolean(control.controllable && metadataWireFormatSupportsEffort(control.wireFormat))
 }
 
 export function modelSupportsWireEffort(model: string, context?: ReasoningControlContext): boolean {
-  if (isEnvTruthy(process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)) {
-    return true
-  }
-  const supported3P = get3PModelCapabilityOverride(model, 'effort')
-  if (supported3P !== undefined) {
-    return supported3P
-  }
   return modelSupportsShimReasoningEffort(model, undefined, undefined, context)
 }
 
 export function resolveOpenAIShimReasoningRequestPlan(options: {
   model: string
-  requestedEffort?: OpenAIEffortLevel
+  requestedEffort?: OpenAIShimEffortLevel
   requestThinkingType?: string
   defaultThinkingType?: string
   thinkingRequestFormat?: OpenAIShimThinkingRequestFormat
   routeId?: string | null
   useRuntimeFallback?: boolean
-  reasoningControl?: Pick<ReasoningControlResolution, 'source' | 'wireFormat' | 'levels'>
+  reasoningControl?: Pick<ReasoningControlResolution, 'source' | 'wireFormat' | 'levels' | 'disableFormat'>
 }): OpenAIShimReasoningRequestPlan {
   const metadataWireFormat = options.reasoningControl?.source === 'metadata'
     ? options.reasoningControl.wireFormat
@@ -608,8 +722,16 @@ export function resolveOpenAIShimReasoningRequestPlan(options: {
   if (wireFormat === 'zai_compatible') {
     const thinkingType = requestedThinkingType ?? defaultThinkingType
     if (thinkingType === 'disabled') {
+      const supportsLowEffort =
+        metadataWireFormat === 'zai_compatible' &&
+        options.reasoningControl?.levels.includes('low') === true &&
+        options.reasoningControl.disableFormat !== 'thinking_type_disabled'
+      const translatedEffort = supportsLowEffort && options.requestedEffort
+        ? normalizeZaiReasoningEffort(options.requestedEffort, true)
+        : 'low'
       return {
-        thinkingType: 'disabled',
+        thinkingType: supportsLowEffort ? 'enabled' : 'disabled',
+        reasoningEffort: supportsLowEffort ? translatedEffort : undefined,
         wireFormat,
         source,
       }
@@ -624,7 +746,10 @@ export function resolveOpenAIShimReasoningRequestPlan(options: {
         metadataWireFormat !== 'zai_compatible' &&
         supportsZaiReasoningEffort(options.model)
       ))
-      ? normalizeZaiReasoningEffort(options.requestedEffort)
+      ? normalizeZaiReasoningEffort(
+        options.requestedEffort,
+        options.reasoningControl?.levels.includes('low') === true,
+      )
       : undefined
     return {
       thinkingType: shouldEnableThinking ? 'enabled' : undefined,
@@ -635,20 +760,50 @@ export function resolveOpenAIShimReasoningRequestPlan(options: {
   }
 
   return {
-    reasoningEffort: options.requestedEffort,
-    wireFormat: options.requestedEffort ? 'reasoning_effort' : undefined,
-    source: options.requestedEffort ? 'legacy' : 'none',
+    thinkingType:
+      (requestedThinkingType ?? defaultThinkingType) === 'disabled' &&
+      options.reasoningControl?.disableFormat === 'thinking_type_disabled'
+        ? 'disabled'
+        : undefined,
+    reasoningEffort:
+      (requestedThinkingType ?? defaultThinkingType) === 'disabled'
+        ? undefined
+        : options.requestedEffort,
+    wireFormat:
+      options.requestedEffort ||
+      ((requestedThinkingType ?? defaultThinkingType) === 'disabled' &&
+        options.reasoningControl?.disableFormat === 'thinking_type_disabled')
+        ? 'reasoning_effort'
+        : undefined,
+    source:
+      options.requestedEffort ||
+      ((requestedThinkingType ?? defaultThinkingType) === 'disabled' &&
+        options.reasoningControl?.disableFormat === 'thinking_type_disabled')
+        ? 'metadata'
+        : 'none',
   }
 }
 // @[MODEL LAUNCH]: Add the new model to the allowlist if it supports 'max' effort.
 // Per API docs, 'max' is supported on the recent Opus models (4.8/4.7/4.6) for
 // public models — other models return an error.
-function legacyModelSupportsMaxEffort(model: string): boolean {
-  const supported3P = get3PModelCapabilityOverride(model, 'max_effort')
+function legacyModelSupportsMaxEffort(
+  model: string,
+  context?: ReasoningControlContext,
+): boolean {
+  const supported3P = get3PModelCapabilityOverride(
+    model,
+    'max_effort',
+    getReasoningApiProvider(context),
+  )
   if (supported3P !== undefined) {
     return supported3P
   }
-  if (model.toLowerCase().includes('opus-4-6') || model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-6') ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   if (process.env.USER_TYPE === 'ant' && resolveAntModel(model)) {
@@ -667,14 +822,22 @@ function legacyModelSupportsXHighEffort(
   if (!legacyModelSupportsEffort(model, context)) {
     return false
   }
-  const supported3P = get3PModelCapabilityOverride(model, 'xhigh_effort')
+  const supported3P = get3PModelCapabilityOverride(
+    model,
+    'xhigh_effort',
+    getReasoningApiProvider(context),
+  )
   if (supported3P !== undefined) {
     return supported3P
   }
   if (modelUsesOpenAIEffort(model, context)) {
     return true
   }
-  if (model.toLowerCase().includes('opus-4-7') || model.toLowerCase().includes('opus-4-8')) {
+  if (
+    isClaude5ModelId(model) ||
+    model.toLowerCase().includes('opus-4-7') ||
+    model.toLowerCase().includes('opus-4-8')
+  ) {
     return true
   }
   return false
@@ -729,8 +892,28 @@ function getLegacyAvailableEffortLevels(
   if (legacyModelSupportsXHighEffort(model, context)) {
     levels.push('xhigh')
   }
-  if (legacyModelSupportsMaxEffort(model)) {
+  if (legacyModelSupportsMaxEffort(model, context)) {
     levels.push('max')
+  }
+  if (
+    getReasoningApiProvider(context) === 'firstParty' &&
+    legacyModelSupportsXHighEffort(model, context)
+  ) {
+    levels.push('ultracode')
+  }
+  return levels
+}
+
+function appendUltracodeLevel(
+  levels: EffortLevel[],
+  context?: ReasoningControlContext,
+): EffortLevel[] {
+  if (
+    getReasoningApiProvider(context) === 'firstParty' &&
+    levels.includes('xhigh') &&
+    !levels.includes('ultracode')
+  ) {
+    return [...levels, 'ultracode']
   }
   return levels
 }
@@ -740,7 +923,7 @@ export function modelSupportsMaxEffort(model: string, context?: ReasoningControl
   if (control.source === 'metadata' || control.source === 'capability' || control.source === 'compat') {
     return control.levels.includes('max')
   }
-  return legacyModelSupportsMaxEffort(model)
+  return legacyModelSupportsMaxEffort(model, context)
 }
 
 export function modelSupportsXHighEffort(model: string, context?: ReasoningControlContext): boolean {
@@ -754,11 +937,12 @@ export function modelSupportsXHighEffort(model: string, context?: ReasoningContr
 export function getAvailableEffortLevels(model: string, context?: ReasoningControlContext): EffortLevel[] {
   const control = resolveModelReasoningControl(model, context)
   if (control.source === 'metadata' || control.source === 'capability' || control.source === 'compat') {
-    return [...control.levels]
+    return appendUltracodeLevel([...control.levels], context)
   }
   return getLegacyAvailableEffortLevels(model, context)
 }
 export function getEffortLevelLabel(level: EffortLevel | OpenAIEffortLevel): string {
+  if (level === 'ultracode') return 'Ultracode'
   if (level === 'xhigh') return 'Extra High'
   if (level === 'max') return 'Max'
   return capitalize(level)
@@ -769,8 +953,21 @@ export function openAIEffortToStandard(level: OpenAIEffortLevel): EffortLevel {
 }
 
 export function standardEffortToOpenAI(level: EffortLevel): OpenAIEffortLevel {
-  if (level === 'max') return 'xhigh'
+  if (level === 'max' || level === 'ultracode') return 'xhigh'
   return level as OpenAIEffortLevel
+}
+
+/**
+ * Effort value the OpenAI-compatible client hands to an Anthropic Messages shim.
+ * Older models still use `xhigh` as the wire form of `max`. Claude 5 accepts
+ * both, so a selected `max` must not be rewritten before the request planner.
+ */
+export function shimWireEffort(
+  model: string,
+  level: EffortLevel,
+): OpenAIShimEffortLevel {
+  if (level === 'max' && isClaude5ModelId(model)) return 'max'
+  return standardEffortToOpenAI(level)
 }
 
 function capitalize(s: string): string {
@@ -796,6 +993,30 @@ export function parseEffortValue(value: unknown): EffortValue | undefined {
 }
 
 /**
+ * Frontmatter (skill / agent / plugin command) effort parser. Identical to
+ * parseEffortValue except it rejects 'ultracode'.
+ *
+ * ultracode is a session-only mode whose defining trait — the standing
+ * multi-agent permission — is granted by getUltracodePermissionAttachment(),
+ * which gates on AppState.effortValue / the env override, NOT on a
+ * command-level effort. A command/skill turn carrying `effort: ultracode`
+ * would therefore send xhigh API effort WITHOUT that permission attachment,
+ * making it indistinguishable from plain xhigh while claiming to be
+ * ultracode. Until command-level effort is threaded into attachment
+ * generation, keep ultracode out of frontmatter — callers fall back to
+ * undefined (model/session default) just as they do for any invalid value.
+ */
+export function parseFrontmatterEffortValue(
+  value: unknown,
+): Exclude<EffortValue, 'ultracode'> | undefined {
+  const parsed = parseEffortValue(value)
+  if (parsed === 'ultracode') {
+    return undefined
+  }
+  return parsed
+}
+
+/**
  * Numeric values are model-default only and not persisted.
  * 'max' can now be persisted by all users.
  * 'xhigh' is a first-class EffortLevel (supported by OpenCode Claude 4.7+)
@@ -805,7 +1026,7 @@ export function parseEffortValue(value: unknown): EffortValue | undefined {
  */
 export function toPersistableEffort(
   value: EffortValue | undefined,
-): EffortLevel | undefined {
+): Exclude<EffortLevel, 'ultracode'> | undefined {
   if (
     value === 'low' ||
     value === 'medium' ||
@@ -847,8 +1068,24 @@ export function resolvePickerEffortPersistence(
   return hadExplicit || picked !== modelDefault ? picked : undefined
 }
 
+export function clampUltracodeEffort(
+  effort: EffortValue | undefined,
+  model: string,
+  context?: ReasoningControlContext,
+): EffortValue | undefined {
+  if (effort === 'ultracode' && !getAvailableEffortLevels(model, context).includes('ultracode')) {
+    // Mirror resolveAppliedEffort's ultracode mapping (xhigh when supported,
+    // else high) so the startup/display clamp and the env/app-state resolution
+    // send the SAME effort to the API. Hardcoding 'max' here meant
+    // `--effort ultracode` (clamped to app state) and `OPENCLAUDE_EFFORT_LEVEL=ultracode`
+    // (resolved live) diverged on max-capable-but-not-xhigh models like opus-4-6.
+    return modelSupportsXHighEffort(model, context) ? 'xhigh' : 'high'
+  }
+  return effort
+}
+
 export function getEffortEnvOverride(): EffortValue | null | undefined {
-  const envOverride = process.env.CLAUDE_CODE_EFFORT_LEVEL
+  const envOverride = process.env.OPENCLAUDE_EFFORT_LEVEL
   return envOverride?.toLowerCase() === 'unset' ||
     envOverride?.toLowerCase() === 'auto'
     ? null
@@ -858,7 +1095,7 @@ export function getEffortEnvOverride(): EffortValue | null | undefined {
 /**
  * Resolve the effort value that will actually be sent to the API for a given
  * model, following the full precedence chain:
- *   env CLAUDE_CODE_EFFORT_LEVEL → appState.effortValue → model default
+ *   env OPENCLAUDE_EFFORT_LEVEL → appState.effortValue → model default
  *
  * Returns undefined when no effort parameter should be sent (env set to
  * 'unset', or no default exists for the model).
@@ -867,7 +1104,7 @@ export function resolveAppliedEffort(
   model: string,
   appStateEffortValue: EffortValue | undefined,
   context?: ReasoningControlContext,
-): EffortValue | undefined {
+): Exclude<EffortValue, 'ultracode'> | undefined {
   const envOverride = getEffortEnvOverride()
   if (envOverride === null) {
     return undefined
@@ -880,12 +1117,28 @@ export function resolveAppliedEffort(
     envOverride ?? appStateEffortValue ?? getDefaultEffortForModel(model, context)
   const control = resolveModelReasoningControl(model, context)
   if (
+    resolved === 'xhigh' &&
+    control.source === 'metadata' &&
+    control.wireFormat === 'reasoning_effort' &&
+    control.levels.length === 3 &&
+    control.levels.includes('low') &&
+    control.levels.includes('high') &&
+    control.levels.includes('max')
+  ) {
+    return 'max'
+  }
+  if (
     typeof resolved === 'string' &&
     (control.source === 'metadata' || control.source === 'capability' || control.source === 'compat') &&
     control.levels.length > 0 &&
     !control.levels.includes(resolved)
   ) {
-    return control.levels.includes('high') ? 'high' : (control.defaultLevel ?? control.levels[0])
+    const fallback = control.levels.includes('high')
+      ? 'high'
+      : (control.defaultLevel ?? control.levels[0])
+    return fallback === 'ultracode'
+      ? modelSupportsXHighEffort(model, context) ? 'xhigh' : 'high'
+      : fallback
   }
   // API rejects 'max' on non-Opus-4.6 Anthropic models — downgrade to 'high'.
   // OpenAI/Codex models use 'max' as the standard form of 'xhigh'; the client
@@ -903,7 +1156,22 @@ export function resolveAppliedEffort(
   if (resolved === 'xhigh' && !modelSupportsXHighEffort(model, context)) {
     return 'high'
   }
+  // ultracode is a meta-level: map it to xhigh (or high if unsupported).
+  if (resolved === 'ultracode') {
+    return modelSupportsXHighEffort(model, context) ? 'xhigh' : 'high'
+  }
   return resolved
+}
+
+function isEffectiveUltracodeDisplay(
+  model: string,
+  effort: EffortValue | undefined,
+  context?: ReasoningControlContext,
+): boolean {
+  return (
+    effort === 'ultracode' &&
+    getAvailableEffortLevels(model, context).includes('ultracode')
+  )
 }
 
 /**
@@ -914,8 +1182,22 @@ export function resolveAppliedEffort(
 export function getDisplayedEffortLevel(
   model: string,
   appStateEffort: EffortValue | undefined,
+  context?: ReasoningControlContext,
 ): EffortLevel {
-  const resolved = resolveAppliedEffort(model, appStateEffort) ?? 'high'
+  // `ultracode` is a meta-mode (the standing multi-agent permission), not just
+  // an API effort alias, so surface it as the current level rather than the
+  // `xhigh`/`high` it maps to at the API boundary — but only when it is the
+  // EFFECTIVE effort. OPENCLAUDE_EFFORT_LEVEL takes precedence over app state
+  // (see resolveAppliedEffort), so `--effort ultracode` with
+  // OPENCLAUDE_EFFORT_LEVEL=high must show high, matching the API and the
+  // permission gate rather than the stale session value.
+  const envOverride = getEffortEnvOverride()
+  const effectiveEffort =
+    envOverride === null ? undefined : (envOverride ?? appStateEffort)
+  if (isEffectiveUltracodeDisplay(model, effectiveEffort, context)) {
+    return 'ultracode'
+  }
+  const resolved = resolveAppliedEffort(model, appStateEffort, context) ?? 'high'
   return convertEffortValueToLevel(resolved)
 }
 
@@ -928,9 +1210,20 @@ export function getDisplayedEffortLevel(
 export function getEffortSuffix(
   model: string,
   effortValue: EffortValue | undefined,
+  context?: ReasoningControlContext,
 ): string {
   if (effortValue === undefined) return ''
-  const resolved = resolveAppliedEffort(model, effortValue)
+  // Surface the ultracode meta-mode here too (Logo/Spinner), consistent with
+  // getDisplayedEffortLevel — but only when it is the EFFECTIVE effort, so a
+  // OPENCLAUDE_EFFORT_LEVEL override wins over the session value rather than
+  // showing ultracode for a turn the API runs at a different effort.
+  const envOverride = getEffortEnvOverride()
+  const effectiveEffort =
+    envOverride === null ? undefined : (envOverride ?? effortValue)
+  if (isEffectiveUltracodeDisplay(model, effectiveEffort, context)) {
+    return ' with ultracode effort'
+  }
+  const resolved = resolveAppliedEffort(model, effortValue, context)
   if (resolved === undefined) return ''
   return ` with ${convertEffortValueToLevel(resolved)} effort`
 }
@@ -983,6 +1276,8 @@ export function getEffortLevelDescription(level: EffortLevel | OpenAIEffortLevel
       return 'Maximum capability with deepest reasoning (Opus 4.8+)'
     case 'xhigh':
       return 'Extra high reasoning effort for complex tasks'
+    case 'ultracode':
+      return 'xhigh effort + standing permission for multi-agent orchestration'
   }
 }
 

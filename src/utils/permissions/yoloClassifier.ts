@@ -28,7 +28,11 @@ import { errorMessage } from '../errors.js'
 import { lazySchema } from '../lazySchema.js'
 import { extractTextContent } from '../messages.js'
 import { resolveAntModel } from '../model/antModels.js'
-import { getMainLoopModel } from '../model/model.js'
+import {
+  getMainLoopModel,
+  isDisabledThinkingRejected,
+  isForcedToolChoiceRejected,
+} from '../model/model.js'
 import { getAutoModeConfig } from '../settings/settings.js'
 import { sideQuery } from '../sideQuery.js'
 import { jsonStringify } from '../slowOperations.js'
@@ -40,6 +44,7 @@ import {
 import {
   extractToolUseBlock,
   parseClassifierResponse,
+  parseStructuredJsonResponse,
 } from './classifierShared.js'
 import { getClaudeTempDir } from './filesystem.js'
 
@@ -69,7 +74,7 @@ const ANTHROPIC_PERMISSIONS_TEMPLATE: string =
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 
 const MAX_CLASSIFIER_TRANSCRIPT_CHARS = 200_000
-const MAX_CLASSIFIER_BLOCK_VALUE_CHARS = 32_000
+export const MAX_CLASSIFIER_BLOCK_VALUE_CHARS = 32_000
 
 function isUsingExternalPermissions(): boolean {
   if (process.env.USER_TYPE !== 'ant') return true
@@ -150,7 +155,7 @@ function getAutoModeDumpDir(): string {
 
 /**
  * Dump the auto mode classifier request and response bodies to the per-user
- * claude temp directory when CLAUDE_CODE_DUMP_AUTO_MODE is set. Files are
+ * claude temp directory when OPENCLAUDE_DUMP_AUTO_MODE is set. Files are
  * named by unix timestamp: {timestamp}[.{suffix}].req.json and .res.json
  */
 async function maybeDumpAutoMode(
@@ -160,7 +165,7 @@ async function maybeDumpAutoMode(
   suffix?: string,
 ): Promise<void> {
   if (process.env.USER_TYPE !== 'ant') return
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_DUMP_AUTO_MODE)) return
+  if (!isEnvTruthy(process.env.OPENCLAUDE_DUMP_AUTO_MODE)) return
   const base = suffix ? `${timestamp}.${suffix}` : `${timestamp}`
   try {
     await mkdir(getAutoModeDumpDir(), { recursive: true })
@@ -285,6 +290,11 @@ const YOLO_CLASSIFIER_TOOL_SCHEMA: BetaToolUnion = {
     },
     required: ['thinking', 'shouldBlock', 'reason'],
   },
+}
+
+const YOLO_CLASSIFIER_OUTPUT_SCHEMA = {
+  ...YOLO_CLASSIFIER_TOOL_SCHEMA.input_schema,
+  additionalProperties: false,
 }
 
 type TranscriptBlock =
@@ -572,7 +582,7 @@ export function buildTranscriptForClassifier(
  * Reads from bootstrap/state.ts cache (populated by context.ts) instead of
  * importing claudemd.ts directly — claudemd → permissions/filesystem →
  * permissions → yoloClassifier is a cycle. context.ts already gates on
- * CLAUDE_CODE_DISABLE_CLAUDE_MDS and normalizes '' to null before caching.
+ * OPENCLAUDE_DISABLE_CLAUDE_MDS and normalizes '' to null before caching.
  * If the cache is unpopulated (tests, or an entrypoint that never calls
  * getUserContext), the classifier proceeds without CLAUDE.md — same as
  * pre-PR behavior.
@@ -783,6 +793,15 @@ function replaceOutputFormatWithXml(systemPrompt: string): string {
   return systemPrompt.replace(toolUseLine, xmlFormat)
 }
 
+function replaceOutputFormatWithStructuredJson(systemPrompt: string): string {
+  const toolUseLine =
+    'Use the classify_result tool to report your classification.'
+  return systemPrompt.replace(
+    toolUseLine,
+    'Respond with JSON matching the required output schema to report your classification.',
+  )
+}
+
 /**
  * Thinking config for classifier calls. The classifier wants short text-only
  * responses — API thinking blocks are ignored by extractTextContent() and waste tokens.
@@ -804,8 +823,9 @@ function getClassifierThinkingConfig(
   model: string,
 ): [false | undefined, number] {
   if (
-    process.env.USER_TYPE === 'ant' &&
-    resolveAntModel(model)?.alwaysOnThinking
+    isDisabledThinkingRejected(model) ||
+    (process.env.USER_TYPE === 'ant' &&
+      resolveAntModel(model)?.alwaysOnThinking)
   ) {
     return [undefined, 2048]
   }
@@ -1216,7 +1236,7 @@ export async function classifyYoloAction(
 
   const model = getClassifierModel()
 
-  // Dispatch to 2-stage XML classifier if enabled via GrowthBook
+  // Dispatch to 2-stage XML classifier if enabled via GrowthBook.
   if (isTwoStageClassifierEnabled()) {
     return classifyYoloActionXml(
       prefixMessages,
@@ -1237,6 +1257,14 @@ export async function classifyYoloAction(
       getTwoStageMode(),
     )
   }
+
+  // Opus 5.5, Sonnet 5.5, and Fable 5.2 reject forced tool_choice (`tool`/`any`).
+  // Use native JSON-schema structured output on the configured model instead of
+  // swapping the security classifier to a different model.
+  const useStructuredOutput = isForcedToolChoiceRejected(model)
+  const effectiveSystemPrompt = useStructuredOutput
+    ? replaceOutputFormatWithStructuredJson(systemPrompt)
+    : systemPrompt
   const [disableThinking, thinkingPadding] = getClassifierThinkingConfig(model)
   try {
     const start = Date.now()
@@ -1246,7 +1274,7 @@ export async function classifyYoloAction(
       system: [
         {
           type: 'text' as const,
-          text: systemPrompt,
+          text: effectiveSystemPrompt,
           cache_control: getCacheControl({ querySource: 'auto_mode' }),
         },
       ],
@@ -1256,11 +1284,20 @@ export async function classifyYoloAction(
         ...prefixMessages,
         { role: 'user' as const, content: userContentBlocks },
       ],
-      tools: [YOLO_CLASSIFIER_TOOL_SCHEMA],
-      tool_choice: {
-        type: 'tool' as const,
-        name: YOLO_CLASSIFIER_TOOL_NAME,
-      },
+      ...(useStructuredOutput
+        ? {
+            output_format: {
+              type: 'json_schema' as const,
+              schema: YOLO_CLASSIFIER_OUTPUT_SCHEMA,
+            },
+          }
+        : {
+            tools: [YOLO_CLASSIFIER_TOOL_SCHEMA],
+            tool_choice: {
+              type: 'tool' as const,
+              name: YOLO_CLASSIFIER_TOOL_NAME,
+            },
+          }),
       maxRetries: getDefaultMaxRetries(),
       signal,
       querySource: 'auto_mode' as const,
@@ -1297,34 +1334,63 @@ export async function classifyYoloAction(
       )
     }
 
-    // Extract the tool use result using shared utility
-    const toolUseBlock = extractToolUseBlock(
-      result.content,
-      YOLO_CLASSIFIER_TOOL_NAME,
-    )
-
-    if (!toolUseBlock) {
-      logForDebugging('Auto mode classifier: No tool use block found', {
-        level: 'warn',
-      })
-      logAutoModeOutcome('parse_failure', model, { failureKind: 'no_tool_use' })
-      return {
-        shouldBlock: true,
-        reason: 'Classifier returned no tool use block - blocking for safety',
-        model,
-        usage,
-        durationMs,
-        promptLengths,
-        stage1RequestId,
-        stage1MsgId,
+    let parsed: z.infer<ReturnType<typeof yoloClassifierResponseSchema>> | null
+    if (useStructuredOutput) {
+      const structured = parseStructuredJsonResponse(
+        result.content,
+        yoloClassifierResponseSchema(),
+      )
+      if (!structured) {
+        logForDebugging(
+          'Auto mode classifier: No structured output text block found',
+          { level: 'warn' },
+        )
+        logAutoModeOutcome('parse_failure', model, {
+          failureKind: 'no_structured_output',
+        })
+        return {
+          shouldBlock: true,
+          reason:
+            'Classifier returned no structured output - blocking for safety',
+          model,
+          usage,
+          durationMs,
+          promptLengths,
+          stage1RequestId,
+          stage1MsgId,
+        }
       }
-    }
+      parsed = structured.parsed
+    } else {
+      // Extract the tool use result using shared utility
+      const toolUseBlock = extractToolUseBlock(
+        result.content,
+        YOLO_CLASSIFIER_TOOL_NAME,
+      )
 
-    // Parse response using shared utility
-    const parsed = parseClassifierResponse(
-      toolUseBlock,
-      yoloClassifierResponseSchema(),
-    )
+      if (!toolUseBlock) {
+        logForDebugging('Auto mode classifier: No tool use block found', {
+          level: 'warn',
+        })
+        logAutoModeOutcome('parse_failure', model, { failureKind: 'no_tool_use' })
+        return {
+          shouldBlock: true,
+          reason: 'Classifier returned no tool use block - blocking for safety',
+          model,
+          usage,
+          durationMs,
+          promptLengths,
+          stage1RequestId,
+          stage1MsgId,
+        }
+      }
+
+      // Parse response using shared utility
+      parsed = parseClassifierResponse(
+        toolUseBlock,
+        yoloClassifierResponseSchema(),
+      )
+    }
     if (!parsed) {
       logForDebugging('Auto mode classifier: Invalid response schema', {
         level: 'warn',
@@ -1441,7 +1507,7 @@ type AutoModeConfig = {
  */
 function getClassifierModel(): string {
   if (process.env.USER_TYPE === 'ant') {
-    const envModel = process.env.CLAUDE_CODE_AUTO_MODE_MODEL
+    const envModel = process.env.OPENCLAUDE_AUTO_MODE_MODEL
     if (envModel) return envModel
   }
   const config = getFeatureValue_CACHED_MAY_BE_STALE(
@@ -1464,7 +1530,7 @@ function resolveTwoStageClassifier():
   | 'thinking'
   | undefined {
   if (process.env.USER_TYPE === 'ant') {
-    const env = process.env.CLAUDE_CODE_TWO_STAGE_CLASSIFIER
+    const env = process.env.OPENCLAUDE_TWO_STAGE_CLASSIFIER
     if (env === 'fast' || env === 'thinking') return env
     if (isEnvTruthy(env)) return true
     if (isEnvDefinedFalsy(env)) return false
@@ -1484,9 +1550,9 @@ function isTwoStageClassifierEnabled(): boolean {
   return v === true || v === 'fast' || v === 'thinking'
 }
 
-function isJsonlTranscriptEnabled(): boolean {
+export function isJsonlTranscriptEnabled(): boolean {
   if (process.env.USER_TYPE === 'ant') {
-    const env = process.env.CLAUDE_CODE_JSONL_TRANSCRIPT
+    const env = process.env.OPENCLAUDE_JSONL_TRANSCRIPT
     if (isEnvTruthy(env)) return true
     if (isEnvDefinedFalsy(env)) return false
   }

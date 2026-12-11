@@ -1,7 +1,7 @@
 import { APIError } from '@anthropic-ai/sdk'
 import { expect, test } from 'bun:test'
 
-import { getAssistantMessageFromError } from './errors.js'
+import { categorizeRetryableAPIError, getAssistantMessageFromError } from './errors.js'
 
 function getFirstText(message: ReturnType<typeof getAssistantMessageFromError>): string {
   const first = message.message.content[0]
@@ -10,6 +10,17 @@ function getFirstText(message: ReturnType<typeof getAssistantMessageFromError>):
   }
   return typeof first.text === 'string' ? first.text : ''
 }
+
+test.each([401, 403])('keeps native authentication retry categories for HTTP %i', status => {
+  const error = APIError.generate(
+    status,
+    undefined,
+    'Infrastructure auth unavailable',
+    new Headers(),
+  )
+
+  expect(categorizeRetryableAPIError(error)).toBe('authentication_failed')
+})
 
 test('maps endpoint_not_found category markers to actionable setup guidance', () => {
   const error = APIError.generate(
@@ -127,4 +138,38 @@ test('maps tool_call_incompatible category markers to model/tool guidance', () =
 
   expect(text).toContain('rejected tool-calling payloads')
   expect(text).toContain('/model')
+})
+
+test('maps tool_stream_unsupported without promising a retry after failure', () => {
+  const error = APIError.generate(
+    400,
+    undefined,
+    'OpenAI API error 400: tool_stream is unsupported [openai_category=tool_stream_unsupported]',
+    new Headers(),
+  )
+
+  const message = getAssistantMessageFromError(error, 'glm-5.2')
+  const text = getFirstText(message)
+
+  expect(text).toContain('rejected the `tool_stream` parameter')
+  expect(text).toContain('cannot be streamed')
+  expect(text).toContain('switch models')
+  expect(text).toMatch(/(\/model|--model)/)
+  expect(text).not.toContain('Retrying')
+})
+
+test('maps stream_options_unsupported after the bounded fallback is exhausted', () => {
+  const error = APIError.generate(
+    400,
+    undefined,
+    'OpenAI API error 400: stream_options is unsupported [openai_category=stream_options_unsupported]',
+    new Headers(),
+  )
+
+  const message = getAssistantMessageFromError(error, 'local-model')
+  const text = getFirstText(message)
+
+  expect(text).toContain('rejected the `stream_options` parameter')
+  expect(text).toContain('without usage reporting')
+  expect(text).not.toContain('Retrying')
 })

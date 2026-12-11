@@ -25,9 +25,17 @@ import { OAUTH_BETA_HEADER } from '../constants/oauth.js'
 import { isClaudeAISubscriber } from './auth.js'
 import { has1mContext } from './context.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
-import { getCanonicalName } from './model/model.js'
+import {
+  getCanonicalName,
+  normalizeModelStringForAPI,
+} from './model/model.js'
+import { isClaude5ModelId } from './model/modelIdMatch.js'
 import { get3PModelCapabilityOverride } from './model/modelSupportOverrides.js'
-import { getAPIProvider, isGithubNativeAnthropicMode } from './model/providers.js'
+import {
+  getAPIProvider,
+  isFirstPartyAnthropicBaseUrl,
+  isGithubNativeAnthropicMode,
+} from './model/providers.js'
 import { getInitialSettings } from './settings/settings.js'
 
 /**
@@ -103,7 +111,7 @@ export function modelSupportsISP(model: string): boolean {
   if (provider === 'foundry') {
     return true
   }
-  if (provider === 'firstParty') {
+  if (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) {
     return !canonical.includes('claude-3-')
   }
   return (
@@ -128,7 +136,7 @@ export function modelSupportsContextManagement(model: string): boolean {
   if (provider === 'foundry') {
     return true
   }
-  if (provider === 'firstParty') {
+  if (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) {
     return !canonical.includes('claude-3-')
   }
   return (
@@ -143,10 +151,14 @@ export function modelSupportsStructuredOutputs(model: string): boolean {
   const canonical = getCanonicalName(model)
   const provider = getAPIProvider()
   // Structured outputs only supported on firstParty and Foundry (not Bedrock/Vertex yet)
-  if (provider !== 'firstParty' && provider !== 'foundry') {
+  if (
+    (provider !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) &&
+    provider !== 'foundry'
+  ) {
     return false
   }
   return (
+    isClaude5ModelId(canonical) ||
     canonical.includes('claude-sonnet-4-6') ||
     canonical.includes('claude-sonnet-4-5') ||
     canonical.includes('claude-opus-4-1') ||
@@ -165,7 +177,10 @@ export function modelSupportsAutoMode(model: string): boolean {
     // External: firstParty-only at launch (PI probes not wired for
     // Bedrock/Vertex/Foundry yet). Checked before allowModels so the GB
     // override can't enable auto mode on unsupported providers.
-    if (process.env.USER_TYPE !== 'ant' && getAPIProvider() !== 'firstParty') {
+    if (
+      getAPIProvider() !== 'firstParty' ||
+      !isFirstPartyAnthropicBaseUrl()
+    ) {
       return false
     }
     // GrowthBook override: tengu_auto_mode_config.allowModels force-enables
@@ -216,8 +231,9 @@ export function getToolSearchBetaHeader(): string {
  */
 export function shouldIncludeFirstPartyOnlyBetas(): boolean {
   return (
-    (getAPIProvider() === 'firstParty' || getAPIProvider() === 'foundry') &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
+    ((getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl()) ||
+      getAPIProvider() === 'foundry') &&
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS)
   )
 }
 
@@ -229,8 +245,19 @@ export function shouldIncludeFirstPartyOnlyBetas(): boolean {
 export function shouldUseGlobalCacheScope(): boolean {
   return (
     getAPIProvider() === 'firstParty' &&
-    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
+    isFirstPartyAnthropicBaseUrl() &&
+    !isEnvTruthy(process.env.OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS)
   )
+}
+
+function getBetaCacheKey(model: string): string {
+  return [
+    model.toLowerCase(),
+    getAPIProvider(),
+    process.env.ANTHROPIC_BASE_URL ?? '',
+    process.env.USER_TYPE ?? '',
+    process.env.OPENCLAUDE_USE_GITHUB ?? '',
+  ].join('\0')
 }
 
 export const getAllModelBetas = memoize((model: string): string[] => {
@@ -243,7 +270,7 @@ export const getAllModelBetas = memoize((model: string): string[] => {
     betaHeaders.push(CLAUDE_CODE_20250219_BETA_HEADER)
     if (
       process.env.USER_TYPE === 'ant' &&
-      process.env.CLAUDE_CODE_ENTRYPOINT === 'cli'
+      process.env.OPENCLAUDE_ENTRYPOINT === 'cli'
     ) {
       if (CLI_INTERNAL_BETA_HEADER) {
         betaHeaders.push(CLI_INTERNAL_BETA_HEADER)
@@ -253,7 +280,12 @@ export const getAllModelBetas = memoize((model: string): string[] => {
   if (isClaudeAISubscriber()) {
     betaHeaders.push(OAUTH_BETA_HEADER)
   }
-  if (has1mContext(model)) {
+  // Claude 5 has a native 1M window. The older context-1m beta is for Claude 4.
+  if (
+    has1mContext(model) &&
+    !isClaude5ModelId(model) &&
+    !isClaude5ModelId(getCanonicalName(normalizeModelStringForAPI(model)))
+  ) {
     betaHeaders.push(CONTEXT_1M_BETA_HEADER)
   }
   if (
@@ -313,7 +345,7 @@ export const getAllModelBetas = memoize((model: string): string[] => {
     betaHeaders.push(CONTEXT_MANAGEMENT_BETA_HEADER)
   }
   // Add strict tool use beta if experiment is enabled.
-  // Gate on includeFirstPartyOnlyBetas: CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS
+  // Gate on includeFirstPartyOnlyBetas: OPENCLAUDE_DISABLE_EXPERIMENTAL_BETAS
   // already strips schema.strict from tool bodies at api.ts's choke point, but
   // this header was escaping that kill switch. Proxy gateways that look like
   // firstParty but forward to Vertex reject this header with 400.
@@ -368,21 +400,25 @@ export const getAllModelBetas = memoize((model: string): string[] => {
     )
   }
   return betaHeaders
-})
+}, getBetaCacheKey)
 
 export const getModelBetas = memoize((model: string): string[] => {
+  if (!shouldUseAnthropicBetaHeaders(model)) {
+    return []
+  }
   const modelBetas = getAllModelBetas(model)
   if (getAPIProvider() === 'bedrock') {
     return modelBetas.filter(b => !BEDROCK_EXTRA_PARAMS_HEADERS.has(b))
   }
   return modelBetas
-})
+}, getBetaCacheKey)
 
 export const getBedrockExtraBodyParamsBetas = memoize(
   (model: string): string[] => {
     const modelBetas = getAllModelBetas(model)
     return modelBetas.filter(b => BEDROCK_EXTRA_PARAMS_HEADERS.has(b))
   },
+  getBetaCacheKey,
 )
 
 /**
@@ -398,7 +434,12 @@ export const getBedrockExtraBodyParamsBetas = memoize(
  */
 export function isAnthropicProvider(): boolean {
   const provider = getAPIProvider()
-  return provider === 'firstParty' || provider === 'bedrock' || provider === 'vertex' || provider === 'foundry'
+  return (
+    (provider === 'firstParty' && isFirstPartyAnthropicBaseUrl()) ||
+    provider === 'bedrock' ||
+    provider === 'vertex' ||
+    provider === 'foundry'
+  )
 }
 
 export function getMergedBetas(
@@ -407,8 +448,9 @@ export function getMergedBetas(
 ): string[] {
   // Beta headers are Anthropic-specific. Non-Anthropic providers (OpenAI,
   // Gemini, Codex, etc.) do not understand them and may reject requests
-  // containing unknown headers. GitHub Native Anthropic mode is an exception.
-  if (!isAnthropicProvider() && !isGithubNativeAnthropicMode(model)) {
+  // containing unknown headers. Custom Anthropic proxies and GitHub Native
+  // Anthropic mode are exceptions because both use Anthropic wire format.
+  if (!shouldUseAnthropicBetaHeaders(model)) {
     return []
   }
 
@@ -423,7 +465,7 @@ export function getMergedBetas(
     }
     if (
       process.env.USER_TYPE === 'ant' &&
-      process.env.CLAUDE_CODE_ENTRYPOINT === 'cli' &&
+      process.env.OPENCLAUDE_ENTRYPOINT === 'cli' &&
       CLI_INTERNAL_BETA_HEADER &&
       !baseBetas.includes(CLI_INTERNAL_BETA_HEADER)
     ) {
@@ -439,6 +481,13 @@ export function getMergedBetas(
 
   // Merge SDK betas without duplicates (already filtered by filterAllowedSdkBetas)
   return [...baseBetas, ...sdkBetas.filter(b => !baseBetas.includes(b))]
+}
+
+function shouldUseAnthropicBetaHeaders(model: string): boolean {
+  return (
+    isAnthropicProvider() ||
+    isGithubNativeAnthropicMode(model)
+  )
 }
 
 export function clearBetasCaches(): void {

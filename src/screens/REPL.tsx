@@ -8,9 +8,13 @@ import { count } from '../utils/array.js';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import figures from 'figures';
+import chalk from 'chalk';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- / n N Esc [ v are bare letters in transcript modal context, same class as g/G/j/k in ScrollKeybindingHandler
 import { useInput } from '../ink.js';
 import { useSearchInput } from '../hooks/useSearchInput.js';
+import { useIdleCompaction } from '../hooks/useIdleCompaction.js';
+import { runIdleCompaction } from '../services/compact/idleCompaction.js';
+import { getCacheSafeParams } from '../services/compact/getCacheSafeParams.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { useSearchHighlight } from '../ink/hooks/use-search-highlight.js';
 import type { JumpHandle } from '../components/VirtualMessageList.js';
@@ -32,15 +36,16 @@ import { useTerminalNotification } from '../ink/useTerminalNotification.js';
 import { hasCursorUpViewportYankBug } from '../ink/terminal.js';
 import { createFileStateCacheWithSizeLimit, mergeFileStateCaches, READ_FILE_STATE_CACHE_SIZE, type FileStateCache } from '../utils/fileStateCache.js';
 import { registerPrunableCache } from '../utils/memoryPressure.js';
-import { updateLastInteractionTime, getLastInteractionTime, getOriginalCwd, getProjectRoot, getSessionId, switchSession, setCostStateForRestore, resetTurnHookDuration, resetTurnToolDuration, resetTurnClassifierDuration, setMainLoopModelOverride, setMainThreadAgentType } from '../bootstrap/state.js';
+import { updateLastInteractionTime, getLastInteractionTime, getMainLoopModelOverride, getMainThreadAgentType, getOriginalCwd, getProjectRoot, getSessionId, getSessionProjectDir, switchSession, setCostStateForRestore, resetTurnHookDuration, resetTurnToolDuration, resetTurnClassifierDuration, setMainLoopModelOverride, setMainThreadAgentType } from '../bootstrap/state.js';
 import { asSessionId, asAgentId } from '../types/ids.js';
 import { logForDebugging } from '../utils/debug.js';
 import { QueryGuard } from '../utils/QueryGuard.js';
-import { getQueryGuardOptionsFromEnv } from '../utils/queryGuardConfig.js';
-import { QueryLifecycleOperationTracker, formatQueryLifecycleAbortSignalReason, formatQueryLifecycleLogMessage, getQueryTerminalReason, type QueryActiveOperationSnapshot, type QueryGuardTimeoutInfo, type QueryLifecycleContext, type QueryTerminalReason } from '../utils/queryLifecycle.js';
+import { getQueryGuardOptionsFromEnv, tryStartQueryWithConfiguredIdleTimeout } from '../utils/queryGuardConfig.js';
+import { QueryLifecycleOperationTracker, formatQueryLifecycleAbortSignalReason, formatQueryLifecycleLogMessage, getQueryTerminalOutcome, getQueryTerminalReason, type QueryActiveOperationSnapshot, type QueryGuardTimeoutInfo, type QueryLifecycleContext, type QueryTerminalReason } from '../utils/queryLifecycle.js';
+import { claimBackgroundTurnBudget, canRestoreDeferredMaxTurnsCap, computeDeferredMaxTurnsCapForBackgroundHandoff, createForegroundTurnBudgetHandoff, getReplMaxTurnsWarning, releaseForegroundTurnBudget, resolveReplMaxTurnsForSession, shouldShowReplMaxTurnsUnlimitedWarning, shouldContinueBackgroundAfterForegroundQuery, waitForForegroundTurnBudgetSettlement, type ForegroundTurnBudgetHandoff } from './replMaxTurns.js';
 import { createCombinedAbortSignal } from '../utils/combinedAbortSignal.js';
 import { isEnvTruthy } from '../utils/envUtils.js';
-import { formatTokens, truncateToWidth } from '../utils/format.js';
+import { formatTokens } from '../utils/format.js';
 import { consumeEarlyInput } from '../utils/earlyInput.js';
 import { setMemberActive } from '../utils/swarm/teamHelpers.js';
 import { isSwarmWorker, generateSandboxRequestId, sendSandboxPermissionRequestViaMailbox, sendSandboxPermissionResponseViaMailbox } from '../utils/swarm/permissionSync.js';
@@ -72,6 +77,9 @@ import type { SSHSession } from '../ssh/createSSHSession.js';
 import { SpinnerWithVerb, BriefIdleStatus, type SpinnerMode } from '../components/Spinner.js';
 import { CompletionFlash } from '../components/Spinner/CompletionFlash.js';
 import { getSystemPrompt } from '../constants/prompts.js';
+import { isReplModeEnabled, REPL_TOOL_NAME } from '../tools/REPLTool/constants.js';
+import { getReplPrimitiveTools } from '../tools/REPLTool/primitiveTools.js';
+import { resolveReplPrimitiveNames } from '../tools/REPLTool/toolWrappers.js';
 import { buildEffectiveSystemPrompt } from '../utils/systemPrompt.js';
 import { getSystemContext, getUserContext } from '../context.js';
 import { getMemoryFiles } from '../utils/claudemd.js';
@@ -90,7 +98,11 @@ import { CommandKeybindingHandlers } from '../hooks/useCommandKeybindings.js';
 import { KeybindingSetup } from '../keybindings/KeybindingProviderSetup.js';
 import { useShortcutDisplay } from '../keybindings/useShortcutDisplay.js';
 import { getShortcutDisplay } from '../keybindings/shortcutFormat.js';
-import { CancelRequestHandler } from '../hooks/useCancelRequest.js';
+import {
+  abortPendingToolPermissionRequests,
+  CancelRequestHandler,
+  type CancelRequestSource,
+} from '../hooks/useCancelRequest.js';
 import { useBackgroundTaskNavigation } from '../hooks/useBackgroundTaskNavigation.js';
 import { useSwarmInitialization } from '../hooks/useSwarmInitialization.js';
 import { useTeammateViewAutoExit } from '../hooks/useTeammateViewAutoExit.js';
@@ -135,17 +147,18 @@ import { BASH_INPUT_TAG, COMMAND_MESSAGE_TAG, COMMAND_NAME_TAG, LOCAL_COMMAND_ST
 import { escapeXml } from '../utils/xml.js';
 import type { ThinkingConfig } from '../utils/thinking.js';
 import { gracefulShutdownSync, isShuttingDown } from '../utils/gracefulShutdown.js';
-import { handlePromptSubmit, type PromptInputHelpers } from '../utils/handlePromptSubmit.js';
+import { buildConcurrentRequeuedPrompt, handlePromptSubmit, isNormalLocalUserPrompt, type PromptInputHelpers } from '../utils/handlePromptSubmit.js';
+import { applyInterruptionCorrectionAutoRestore, applyInterruptionCorrectionAwareMessageUpdate, buildInterruptionCorrectionMessageViews, InterruptionCorrectionTracker } from '../utils/interruptionCorrection.js';
 import { useQueueProcessor } from '../hooks/useQueueProcessor.js';
 import { useMailboxBridge } from '../hooks/useMailboxBridge.js';
 import { queryCheckpoint, logQueryProfileReport, clearQueryProfile } from '../utils/queryProfiler.js';
 import type { Message as MessageType, UserMessage, ProgressMessage, HookResultMessage, PartialCompactDirection } from '../types/message.js';
-import { query } from '../query.js';
+import { query, type QueryTurnBudget } from '../query.js';
+import type { Terminal as QueryTerminal } from '../query/transitions.js';
 import type { AutoCompactTrackingState } from '../services/compact/autoCompact.js';
 import { mergeClients, useMergedClients } from '../hooks/useMergedClients.js';
 import { getQuerySourceForREPL } from '../utils/promptCategory.js';
-import { useMergedTools } from '../hooks/useMergedTools.js';
-import { mergeAndFilterTools } from '../utils/toolPool.js';
+import { resolveInteractiveToolPool } from '../hooks/useMergedTools.js';
 import { useMergedCommands } from '../hooks/useMergedCommands.js';
 import { useSkillsChange } from '../hooks/useSkillsChange.js';
 import { useManagePlugins } from '../hooks/useManagePlugins.js';
@@ -160,9 +173,8 @@ import { randomUUID, type UUID } from 'crypto';
 import { processSessionStartHooks } from '../utils/sessionStart.js';
 import { executeSessionEndHooks, getSessionEndHookTimeoutMs } from '../utils/hooks.js';
 import { type IDESelection, useIdeSelection } from '../hooks/useIdeSelection.js';
-import { getTools, assembleToolPool } from '../tools.js';
+import { getTools } from '../tools.js';
 import type { AgentDefinition } from '../tools/AgentTool/loadAgentsDir.js';
-import { resolveAgentTools } from '../tools/AgentTool/agentToolUtils.js';
 import { resumeAgentBackground } from '../tools/AgentTool/resumeAgent.js';
 import { useMainLoopModel } from '../hooks/useMainLoopModel.js';
 import { useAppState, useSetAppState, useAppStateStore, type AppState } from '../state/AppState.js';
@@ -182,7 +194,7 @@ import type { AgentColorName } from '../tools/AgentTool/agentColorManager.js';
 import { fileHistoryMakeSnapshot, type FileHistoryState, fileHistoryRewind, type FileHistorySnapshot, copyFileHistoryForResume, fileHistoryEnabled, fileHistoryHasAnyChanges } from '../utils/fileHistory.js';
 import { type AttributionState, incrementPromptCount } from '../utils/commitAttribution.js';
 import { recordAttributionSnapshot } from '../utils/sessionStorage.js';
-import { computeStandaloneAgentContext, restoreAgentFromSession, restoreSessionStateFromLog, restoreWorktreeForResume, exitRestoredWorktree } from '../utils/sessionRestore.js';
+import { captureResumeWorkspace, withCodeModeResumeActivation, withCodeModeStartupNotice, computeStandaloneAgentContext, restoreAgentFromSession, restoreSessionStateFromLog, restoreWorktreeForResume, exitRestoredWorktree } from '../utils/sessionRestore.js';
 import { notifySessionMetadataChanged } from '../utils/sessionState.js';
 import { isBgSession, updateSessionName, updateSessionActivity } from '../utils/concurrentSessions.js';
 import { isInProcessTeammateTask, type InProcessTeammateTaskState } from '../tasks/InProcessTeammateTask/types.js';
@@ -206,7 +218,7 @@ import { useIDEIntegration } from '../hooks/useIDEIntegration.js';
 import exit from '../commands/exit/index.js';
 import { ExitFlow } from '../components/ExitFlow.js';
 import { getCurrentWorktreeSession } from '../utils/worktree.js';
-import { popAllEditable, enqueue, type SetAppState, getCommandQueue, getCommandQueueLength, removeByFilter } from '../utils/messageQueueManager.js';
+import { popAllEditable, enqueue, prepend, type SetAppState, getCommandQueue, getCommandQueueLength, removeByFilter } from '../utils/messageQueueManager.js';
 import { useCommandQueue } from '../hooks/useCommandQueue.js';
 import { SessionBackgroundHint } from '../components/SessionBackgroundHint.js';
 import { startBackgroundSession } from '../tasks/LocalMainSessionTask.js';
@@ -215,11 +227,22 @@ import { diagnosticTracker } from '../services/diagnosticTracking.js';
 import { handleSpeculationAccept, type ActiveSpeculationState } from '../services/PromptSuggestion/speculation.js';
 import { IdeOnboardingDialog } from '../components/IdeOnboardingDialog.js';
 import { EffortCallout, shouldShowEffortCallout } from '../components/EffortCallout.js';
-import type { EffortValue } from '../utils/effort.js';
+import { getDisplayedEffortLevel, type EffortValue } from '../utils/effort.js';
 import { RemoteCallout } from '../components/RemoteCallout.js';
-import { getAPIProvider } from '../utils/model/providers.js';
 import { activityManager } from '../utils/activityManager.js';
 import { createAbortController } from '../utils/abortController.js';
+import {
+  flushInterruptionTrace,
+  getInterruptionSignalAbortEventId,
+  registerInterruptionController,
+  requestAbort,
+  traceInterruptionEvent,
+} from '../utils/interruptionTrace.js';
+import { driveQueryEvents } from '../utils/queryEventDriver.js';
+import {
+  requestBackgroundHandoffAbort,
+  requestPriorityNowAbort,
+} from '../utils/replInterruption.js';
 import { MCPConnectionManager } from 'src/services/mcp/MCPConnectionManager.js';
 import { useFeedbackSurvey } from 'src/components/FeedbackSurvey/useFeedbackSurvey.js';
 import { useMemorySurvey } from 'src/components/FeedbackSurvey/useMemorySurvey.js';
@@ -272,20 +295,26 @@ const WebBrowserPanelModule = feature('WEB_BROWSER_TOOL') ? require('../tools/We
 import { IssueFlagBanner } from '../components/PromptInput/IssueFlagBanner.js';
 import { useIssueFlagBanner } from '../hooks/useIssueFlagBanner.js';
 import { CompanionSprite, CompanionFloatingBubble, MIN_COLS_FOR_FULL_SPRITE } from '../buddy/CompanionSprite.js';
+import { CompanionActionFX } from '../buddy/CompanionActionFX.js';
 import { isBuddyEnabled } from '../buddy/feature.js';
 import { fireCompanionObserver } from '../buddy/observer.js';
+import type { CompanionActivity } from '../buddy/heroMoods.js';
+import { lastTurnFailed } from '../buddy/turnOutcome.js';
+import { useCompanionMoodClock } from '../buddy/useCompanionMoodClock.js';
 // Session manager removed - using AppState now
 import type { RemoteSessionConfig } from '../remote/RemoteSessionManager.js';
 import { REMOTE_SAFE_COMMANDS } from '../commands.js';
 import type { RemoteMessageContent } from '../utils/teleport/api.js';
 import { FullscreenLayout, useUnseenDivider, computeUnseenDivider } from '../components/FullscreenLayout.js';
 import { isFullscreenEnvEnabled, maybeGetTmuxMouseHint, isMouseTrackingEnabled } from '../utils/fullscreen.js';
+import { focusUnseenDivider, isFocusViewActive } from '../utils/focusView.js';
 import { AlternateScreen } from '../ink/components/AlternateScreen.js';
 import { ScrollKeybindingHandler } from '../components/ScrollKeybindingHandler.js';
 import { useMessageActions, MessageActionsKeybindings, MessageActionsBar, type MessageActionsState, type MessageActionsNav, type MessageActionCaps } from '../components/messageActions.js';
 import { setClipboard } from '../ink/termio/osc.js';
 import type { ScrollBoxHandle } from '../ink/components/ScrollBox.js';
 import { createAttachmentMessage, getQueuedCommandAttachments } from '../utils/attachments.js';
+import { dedupeQueuedTaskNotifications, filterClaimedTaskNotificationsForRestore, pendingCommandsForEmbeddedNotifications } from '../utils/taskNotificationIdentity.js';
 
 // Stable empty array for hooks that accept MCPServerConnection[] — avoids
 // creating a new [] literal on every render in remote mode, which would
@@ -337,12 +366,6 @@ async function launchUltraplan(_opts: {
   onSessionReady: (msg: string) => void;
 }): Promise<string> {
   throw new Error('Ultraplan is not available in this build');
-}
-
-function median(values: number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? Math.round((sorted[mid - 1]! + sorted[mid]!) / 2) : sorted[mid]!;
 }
 
 /**
@@ -568,6 +591,11 @@ function summarizeActiveOperations(snapshot: QueryActiveOperationSnapshot): stri
 function logQueryLifecycle(event: string, context: QueryLifecycleContext, extras = ''): void {
   logForDebugging(formatQueryLifecycleLogMessage(event, context, extras));
 }
+// Default per-prompt cap for every local interactive REPL entrypoint. Headless
+// and SDK callers retain their explicit maxTurns contracts. Local interactive
+// callers can raise the cap via --max-turns, OPENCLAUDE_MAX_TURNS /
+// CLAUDE_CODE_MAX_TURNS, or `/config` → Max turns (interactive).
+// Remote-backed sessions are not capped here.
 export type Props = {
   commands: Command[];
   debug: boolean;
@@ -616,6 +644,8 @@ export type Props = {
   thinkingConfig: ThinkingConfig;
   // Model to fallback to when primary model returns overloaded errors (529)
   fallbackModel?: string;
+  // Bound a single interactive prompt's sequential tool-use turns.
+  maxTurns?: number;
 };
 export type Screen = 'prompt' | 'transcript';
 export function REPL({
@@ -645,20 +675,45 @@ export function REPL({
   directConnectConfig,
   sshSession,
   thinkingConfig,
-  fallbackModel
+  fallbackModel,
+  maxTurns: maxTurnsProp
 }: Props): React.ReactNode {
+  // Resolve at query time so `/config` changes apply on the next prompt
+  // without requiring a REPL remount. CLI prop still wins over env/config.
   const isRemoteSession = !!remoteSessionConfig;
+  const foregroundTurnBudgetRef = useRef<ForegroundTurnBudgetHandoff | null>(null);
+  const backgroundHandoffStartedRef = useRef(false);
+  const [backgroundHandoffPreparing, setBackgroundHandoffPreparing] = useState(false);
+
+  useEffect(() => {
+    if (
+      shouldShowReplMaxTurnsUnlimitedWarning(maxTurnsProp, {
+        isRemoteSession,
+        directConnectConfig,
+        sshSession,
+      })
+    ) {
+      const warning = getReplMaxTurnsWarning(maxTurnsProp)
+      if (warning) {
+        process.stderr.write(chalk.yellow(`${warning}\n`))
+      }
+    }
+  }, [maxTurnsProp, isRemoteSession, directConnectConfig, sshSession]);
 
   // Env-var gates hoisted to mount-time — isEnvTruthy does toLowerCase+trim+
   // includes, and these were on the render path (hot during PageUp spam).
-  const titleDisabled = useMemo(() => isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE), []);
-  const disableVirtualScroll = useMemo(() => isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_VIRTUAL_SCROLL), []);
+  const titleDisabled = useMemo(() => isEnvTruthy(process.env.OPENCLAUDE_DISABLE_TERMINAL_TITLE), []);
+  const disableVirtualScroll = useMemo(() => isEnvTruthy(process.env.OPENCLAUDE_DISABLE_VIRTUAL_SCROLL), []);
   const disableMessageActions = feature('MESSAGE_ACTIONS') ?
     // biome-ignore lint/correctness/useHookAtTopLevel: feature() is a compile-time constant
-    useMemo(() => isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_MESSAGE_ACTIONS), []) : false;
+    useMemo(() => isEnvTruthy(process.env.OPENCLAUDE_DISABLE_MESSAGE_ACTIONS), []) : false;
 
   // Agent definition is state so /resume can update it mid-session
   const [mainThreadAgentDefinition, setMainThreadAgentDefinition] = useState(initialMainThreadAgentDefinition);
+  const mainThreadAgentDefinitionRef = useRef(mainThreadAgentDefinition);
+  useEffect(() => {
+    mainThreadAgentDefinitionRef.current = mainThreadAgentDefinition;
+  }, [mainThreadAgentDefinition]);
   const toolPermissionContext = useAppState(s => s.toolPermissionContext);
   const verbose = useAppState(s => s.verbose);
   const mcp = useAppState(s => s.mcp);
@@ -739,6 +794,14 @@ export function REPL({
   const terminal = useTerminalNotification();
   const mainLoopModel = useMainLoopModel();
   const appMainLoopModel = useAppState(s => s.mainLoopModel);
+  // Ambient ultracode indicator for the prompt border. Reactive to /effort so
+  // the border flips the moment ultracode is (de)selected, independent of the
+  // per-turn spinner color (which is set at query start in onQuery).
+  const effortValue = useAppState(s => s.effortValue);
+  const isUltracode = useMemo(
+    () => getDisplayedEffortLevel(mainLoopModel, effortValue) === 'ultracode',
+    [mainLoopModel, effortValue],
+  );
   const appMainLoopModelForSession = useAppState(s => s.mainLoopModelForSession);
   const initialAgentModelSelection = !hasExplicitModelOverride && initialMainThreadAgentDefinition?.model && initialMainThreadAgentDefinition.model !== 'inherit' ? getActiveSessionAgentModelSelection({
     agent: initialMainThreadAgentDefinition,
@@ -789,7 +852,11 @@ export function REPL({
   // /brief mid-session leaves the stale tool list (no SendUserMessage) and
   // the model emits plain text the brief filter hides.
   const isBriefOnly = useAppState(s => s.isBriefOnly);
-  const localTools = useMemo(() => getTools(toolPermissionContext), [toolPermissionContext, proactiveActive, isBriefOnly]);
+  // Code Mode lives in module state rather than AppState. Sampling it as a
+  // render-scoped dependency makes an in-place resume (which always publishes
+  // the resumed messages) rebuild the local inventory for the resumed mode.
+  const replModeActive = isReplModeEnabled();
+  const localTools = useMemo(() => getTools(toolPermissionContext), [toolPermissionContext, proactiveActive, isBriefOnly, replModeActive]);
   useKickOffCheckAndDisableBypassPermissionsIfNeeded();
   useKickOffCheckAndDisableAutoModeIfNeeded();
   const [dynamicMcpConfig, setDynamicMcpConfig] = useState<Record<string, ScopedMcpServerConfig> | undefined>(initialDynamicMcpConfig);
@@ -799,7 +866,7 @@ export function REPL({
   const [screen, setScreen] = useState<Screen>('prompt');
   const [showAllInTranscript, setShowAllInTranscript] = useState(false);
   // [ forces the dump-to-scrollback path inside transcript mode. Separate
-  // from CLAUDE_CODE_NO_FLICKER=0 (which is process-lifetime) — this is
+  // from OPENCLAUDE_NO_FLICKER=0 (which is process-lifetime) — this is
   // ephemeral, reset on transcript exit. Diagnostic escape hatch so
   // terminal/tmux native cmd-F can search the full flat render.
   const [dumpMode, setDumpMode] = useState(false);
@@ -894,25 +961,13 @@ export function REPL({
   useSwarmInitialization(setAppState, initialMessages, {
     enabled: !isRemoteSession
   });
-  const mergedTools = useMergedTools(combinedInitialTools, mcp.tools, toolPermissionContext);
-
-  // Apply agent tool restrictions if mainThreadAgentDefinition is set
   const {
     tools,
     allowedAgentTypes
-  } = useMemo(() => {
-    if (!mainThreadAgentDefinition) {
-      return {
-        tools: mergedTools,
-        allowedAgentTypes: undefined as string[] | undefined
-      };
-    }
-    const resolved = resolveAgentTools(mainThreadAgentDefinition, mergedTools, false, true);
-    return {
-      tools: resolved.resolvedTools,
-      allowedAgentTypes: resolved.allowedAgentTypes
-    };
-  }, [mainThreadAgentDefinition, mergedTools]);
+  } = useMemo(
+    () => resolveInteractiveToolPool(combinedInitialTools, mcp.tools, toolPermissionContext, mainThreadAgentDefinition),
+    [combinedInitialTools, mcp.tools, toolPermissionContext, mainThreadAgentDefinition]
+  );
 
   // Merge commands from local state, plugins, and MCP
   const commandsWithPlugins = useMergedCommands(localCommands, pluginCommands as Command[]);
@@ -966,7 +1021,9 @@ export function REPL({
 
   // Ref for the synchronous restore callback — set after restoreMessageSync is
   // defined, read in the onQuery finally block for auto-restore on interrupt.
-  const restoreMessageSyncRef = useRef<(m: UserMessage) => void>(() => { });
+  const restoreMessageSyncRef = useRef<(m: UserMessage, options?: {
+    preserveInterruptionCorrectionReminder?: boolean;
+  }) => void>(() => { });
 
   // Ref to the fullscreen layout's scroll box for keyboard scrolling.
   // Null when fullscreen mode is disabled (ref never attached).
@@ -995,6 +1052,21 @@ export function REPL({
   }
   const queryGuard = queryGuardRef.current;
 
+  // A user-cancelled model turn arms one hidden reminder for the next normal
+  // local prompt. The tracker reads QueryGuard directly so its tested lifecycle
+  // rules cannot drift from the REPL's active-query identity.
+  const interruptionCorrectionTrackerRef = useRef<InterruptionCorrectionTracker | null>(null);
+  if (interruptionCorrectionTrackerRef.current === null) {
+    interruptionCorrectionTrackerRef.current = new InterruptionCorrectionTracker(queryGuard, getSessionId);
+  }
+  const interruptionCorrectionTracker = interruptionCorrectionTrackerRef.current;
+  const takeInterruptionCorrectionReminder = useCallback(() => {
+    return interruptionCorrectionTracker.takeReminder();
+  }, []);
+  const restoreInterruptionCorrectionReminder = useCallback(() => {
+    interruptionCorrectionTracker.restoreReminder();
+  }, []);
+
   // Subscribe to the guard — true during dispatching or running.
   // This is the single source of truth for "is a local query in flight".
   const isQueryActive = React.useSyncExternalStore(queryGuard.subscribe, queryGuard.getSnapshot);
@@ -1009,7 +1081,7 @@ export function REPL({
   // Derived: any loading source active. Read-only — no setter. Local query
   // loading is driven by queryGuard (reserve/tryStart/end/cancelReservation),
   // external loading by setIsExternalLoading.
-  const isLoading = isQueryActive || isExternalLoading;
+  const isLoading = isQueryActive || isExternalLoading || backgroundHandoffPreparing;
 
   // Elapsed time is computed by SpinnerWithVerb from these refs on each
   // animation frame, avoiding a useInterval that re-renders the entire REPL.
@@ -1176,6 +1248,8 @@ export function REPL({
     setToolJSXInternal(args);
   }, []);
   const [toolUseConfirmQueue, setToolUseConfirmQueue] = useState<ToolUseConfirm[]>([]);
+  const activePermissionSessionId = getSessionId();
+  const activeToolUseConfirmQueue = toolUseConfirmQueue.filter(item => item.permissionSessionId === undefined || item.permissionSessionId === activePermissionSessionId);
   // Sticky footer JSX registered by permission request components (currently
   // only ExitPlanModePermissionRequest). Renders in FullscreenLayout's `bottom`
   // slot so response options stay visible while the user scrolls a long plan.
@@ -1210,7 +1284,7 @@ export function REPL({
   const haikuTitleAttemptedRef = useRef((initialMessages?.length ?? 0) > 0);
   const agentTitle = mainThreadAgentDefinition?.agentType;
   const terminalTitle = sessionTitle ?? agentTitle ?? haikuTitle ?? 'OpenClaude';
-  const isWaitingForApproval = toolUseConfirmQueue.length > 0 || promptQueue.length > 0 || pendingWorkerRequest || pendingSandboxRequest;
+  const isWaitingForApproval = activeToolUseConfirmQueue.length > 0 || promptQueue.length > 0 || pendingWorkerRequest || pendingSandboxRequest;
   // Local-jsx commands (like /plugin, /config) show user-facing dialogs that
   // wait for input. Require jsx != null — if the flag is stuck true but jsx
   // is null, treat as not-showing so TextInput focus and queue processor
@@ -1230,7 +1304,7 @@ export function REPL({
     }
   }, [isLoading, isWaitingForApproval, isShowingLocalJSXCommand]);
   const sessionStatus: TabStatusKind = isWaitingForApproval || isShowingLocalJSXCommand ? 'waiting' : isLoading ? 'busy' : 'idle';
-  const waitingFor = sessionStatus !== 'waiting' ? undefined : toolUseConfirmQueue.length > 0 ? `approve ${toolUseConfirmQueue[0]!.tool.name}` : pendingWorkerRequest ? 'worker request' : pendingSandboxRequest ? 'sandbox request' : isShowingLocalJSXCommand ? 'dialog open' : 'input needed';
+  const waitingFor = sessionStatus !== 'waiting' ? undefined : activeToolUseConfirmQueue.length > 0 ? `approve ${activeToolUseConfirmQueue[0]!.tool.name}` : pendingWorkerRequest ? 'worker request' : pendingSandboxRequest ? 'sandbox request' : isShowingLocalJSXCommand ? 'dialog open' : 'input needed';
 
   // Push status to the PID file for `claude ps`. Fire-and-forget; ps falls
   // back to transcript-tail derivation when this is missing/stale.
@@ -1277,9 +1351,10 @@ export function REPL({
   // that queue functional updaters then synchronously read the ref
   // (e.g. handleSpeculationAccept → onQuery) see stale data.
   const setMessages = useCallback((action: React.SetStateAction<MessageType[]>) => {
-    const prev = messagesRef.current;
-    const next = typeof action === 'function' ? action(messagesRef.current) : action;
-    messagesRef.current = next;
+    const {
+      previousMessages: prev,
+      nextMessages: next
+    } = applyInterruptionCorrectionAwareMessageUpdate(messagesRef, action, interruptionCorrectionTracker);
     if (next.length < userInputBaselineRef.current) {
       // Shrank (compact/rewind/clear) — clamp so placeholderText's length
       // check can't go stale.
@@ -1300,7 +1375,10 @@ export function REPL({
       }
     }
     rawSetMessages(next);
-  }, []);
+  }, [interruptionCorrectionTracker]);
+  useEffect(() => {
+    setMessages(withCodeModeStartupNotice);
+  }, [setMessages]);
   // Capture the baseline message count alongside the placeholder text so
   // the render can hide it once displayedMessages grows past the baseline.
   const setUserInputOnProcessing = useCallback((input: string | undefined) => {
@@ -1335,9 +1413,20 @@ export function REPL({
   const [cursor, setCursor] = useState<MessageActionsState | null>(null);
   const cursorNavRef = useRef<MessageActionsNav | null>(null);
   // Memoized so Messages' React.memo holds.
-  const unseenDivider = useMemo(() => computeUnseenDivider(messages, dividerIndex),
+  // Read at render time: /tui and /config can change the inputs mid-session.
+  const focusViewOn = isFocusViewActive({
+    isBriefOnly,
+    disableSlashCommands,
+    isRemoteSession: isRemoteSession || !!sshSession || !!directConnectConfig
+  });
+  const unseenDivider = useMemo(() => {
+    const divider = computeUnseenDivider(messages, dividerIndex);
+    if (!focusViewOn) return divider;
+    // Focus view hides tool rows and narration, so count only turns that
+    // end in a final response.
+    return focusUnseenDivider(divider, messages, dividerIndex, isLoading);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- length change covers appends; useUnseenDivider's count-drop guard clears dividerIndex on replace/rewind
-    [dividerIndex, messages.length]);
+  }, [dividerIndex, messages.length, focusViewOn, focusViewOn && isLoading]);
   // Re-pin scroll to bottom and clear the unseen-messages baseline. Called
   // on any user-driven return-to-live action (submit, type-into-empty,
   // overlay appear/dismiss).
@@ -1346,6 +1435,14 @@ export function REPL({
     onRepin();
     setCursor(null);
   }, [onRepin, setCursor]);
+  // Toggling focus view collapses or restores most of the list, so snap to the
+  // bottom and clear the message cursor, which may point at a hidden row.
+  const prevFocusViewOn = useRef(focusViewOn);
+  useEffect(() => {
+    if (prevFocusViewOn.current === focusViewOn) return;
+    prevFocusViewOn.current = focusViewOn;
+    repinScroll();
+  }, [focusViewOn, repinScroll]);
   // Backstop for the submit-handler repin at onSubmit. If a buffered stdin
   // event (wheel/drag) races between handler-fire and state-commit, the
   // handler's scrollToBottom can be undone. This effect fires on the render
@@ -1469,6 +1566,13 @@ export function REPL({
     setLocalCommands(prev => prev.filter(cmd => remoteCommandSet.has(cmd.name) || REMOTE_SAFE_COMMANDS.has(cmd)));
   }, [setLocalCommands]);
   const [inProgressToolUseIDs, setInProgressToolUseIDs] = useState<Set<string>>(new Set());
+  // What the agent is doing, for the companion's mood. isWaitingForApproval
+  // is scoped to this session's permission queue and prompts. lastTurnFailed
+  // scans back only to the last assistant message, so it stays cheap. The
+  // mood clock lives here, not in the sprite, because the sprite unmounts
+  // while dialogs cover the prompt.
+  const companionActivity: CompanionActivity = isWaitingForApproval ? 'waiting' : isLoading ? inProgressToolUseIDs.size > 0 ? 'working' : 'thinking' : 'idle';
+  const companionMoodClock = useCompanionMoodClock(companionActivity, lastTurnFailed(messages));
   const hasInterruptibleToolInProgressRef = useRef(false);
   const queryLifecycleTrackerRef = useRef(new QueryLifecycleOperationTracker());
 
@@ -1528,11 +1632,34 @@ export function REPL({
     startupChecksStartedRef.current = true;
     void performStartupChecks(setAppState);
   }, [setAppState, isRemoteSession, hasHadFirstSubmission]);
+  const reducedMotion = useAppState(s => s.settings.prefersReducedMotion) ?? false;
   // Ref instead of state to avoid triggering React re-renders on every
-  // streaming text_delta. The spinner reads this via its animation timer.
+  // streaming text_delta. In reduced-motion mode we publish an initial update
+  // and then throttle subsequent token-display refreshes.
   const responseLengthRef = useRef(0);
+  const [reducedMotionResponseLength, setReducedMotionResponseLength] = useState(0);
+  const reducedMotionRef = useRef(reducedMotion);
+  const reducedMotionResponseLengthTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    reducedMotionRef.current = reducedMotion;
+    if (reducedMotion) {
+      setReducedMotionResponseLength(responseLengthRef.current);
+    }
+  }, [reducedMotion]);
+  useEffect(() => () => {
+    if (reducedMotionResponseLengthTimerRef.current) {
+      clearTimeout(reducedMotionResponseLengthTimerRef.current);
+    }
+  }, []);
   const setResponseLength = useCallback((f: (prev: number) => number) => {
-    responseLengthRef.current = f(responseLengthRef.current);
+    const next = f(responseLengthRef.current);
+    responseLengthRef.current = next;
+    if (!reducedMotionRef.current || reducedMotionResponseLengthTimerRef.current) return;
+    setReducedMotionResponseLength(next);
+    reducedMotionResponseLengthTimerRef.current = setTimeout(() => {
+      reducedMotionResponseLengthTimerRef.current = null;
+      setReducedMotionResponseLength(responseLengthRef.current);
+    }, 200);
   }, []);
 
   // Streaming text display. streamingTextRef holds the full accumulated text
@@ -1548,7 +1675,6 @@ export function REPL({
   const [streamingText, setStreamingText] = useState<string | null>(null);
   const streamingTextRef = useRef<string | null>(null);
   const lastFlushedStreamingVisibleRef = useRef<string | null>(null);
-  const reducedMotion = useAppState(s => s.settings.prefersReducedMotion) ?? false;
   const showStreamingText = !reducedMotion && !hasCursorUpViewportYankBug();
   const onStreamingText = useCallback((f: (current: string | null) => string | null) => {
     // decideStreamingTextUpdate keeps the ref current even when the live preview
@@ -1689,6 +1815,11 @@ export function REPL({
     // does not leave the progress bar rendered in the idle UI.
     setCompactProgressRatio(null);
     responseLengthRef.current = 0;
+    setReducedMotionResponseLength(0);
+    if (reducedMotionResponseLengthTimerRef.current) {
+      clearTimeout(reducedMotionResponseLengthTimerRef.current);
+      reducedMotionResponseLengthTimerRef.current = null;
+    }
     streamingTextRef.current = null;
     lastFlushedStreamingVisibleRef.current = null;
     setStreamingText(null);
@@ -1800,7 +1931,20 @@ export function REPL({
     const activeAbortController = abortControllerRef.current;
     if (activeAbortController && !activeAbortController.signal.aborted) {
       logQueryLifecycle('abort_requested', timeout.context, formatQueryLifecycleAbortSignalReason(timeoutAbortReason));
-      activeAbortController.abort(timeoutAbortReason);
+      requestAbort(activeAbortController, timeoutAbortReason, {
+        source: 'query_guard',
+        causalEventId: timeout.causalEventId,
+        subsystem: 'repl',
+        phase: 'timeout',
+        queryId: timeout.context.queryId,
+        queryGeneration: timeout.generation,
+        querySource: timeout.context.querySource,
+        controllerRole: 'query-root',
+        elapsedQueryMs: timeout.elapsedMs,
+        activeApiCallCount: timeout.activeOperations.apiCalls.length,
+        activeToolUseCount: timeout.activeOperations.toolUses.length,
+      });
+      flushInterruptionTrace('query_guard_timeout');
     }
     if (timeout.activeOperations.apiCalls.length > 0) {
       logForDebugging(`api.call.active_on_abort queryId=${timeout.context.queryId} generation=${timeout.generation} ${timeoutOperations}`);
@@ -1823,7 +1967,7 @@ export function REPL({
     return queryGuard.setTimeoutHandler(abortTimedOutQuery);
   }, [abortTimedOutQuery, queryGuard]);
 
-  const showSpinner = (!toolJSX || toolJSX.showSpinner === true) && toolUseConfirmQueue.length === 0 && promptQueue.length === 0 && (
+  const showSpinner = (!toolJSX || toolJSX.showSpinner === true) && activeToolUseConfirmQueue.length === 0 && promptQueue.length === 0 && (
     // Show spinner during input processing, API call, while teammates are running,
     // or while pending task notifications are queued (prevents spinner bounce between consecutive notifications)
     isLoading || userInputOnProcessing || hasRunningTeammates ||
@@ -1840,7 +1984,7 @@ export function REPL({
 
   // Check if any permission or ask question prompt is currently visible
   // This is used to prevent the survey from opening while prompts are active
-  const hasActivePrompt = toolUseConfirmQueue.length > 0 || promptQueue.length > 0 || sandboxPermissionRequestQueue.length > 0 || elicitation.queue.length > 0 || workerSandboxPermissions.queue.length > 0;
+  const hasActivePrompt = activeToolUseConfirmQueue.length > 0 || promptQueue.length > 0 || sandboxPermissionRequestQueue.length > 0 || elicitation.queue.length > 0 || workerSandboxPermissions.queue.length > 0;
   const feedbackSurveyOriginal = useFeedbackSurvey(messages, isLoading, submitCount, 'session', hasActivePrompt);
   const showIssueFlagBanner = useIssueFlagBanner(messages, submitCount);
 
@@ -1887,239 +2031,319 @@ export function REPL({
     ...prev,
     fileHistory: fileHistoryState
   })));
+  const resumeInProgressRef = useRef(false);
   const resume = useCallback(async (sessionId: UUID, log: LogOption, entrypoint: ResumeEntrypoint) => {
+    if (resumeInProgressRef.current || queryGuard.activeContext) {
+      throw new Error('Wait for the current operation to finish before resuming.');
+    }
+    resumeInProgressRef.current = true;
+    // Slash commands usually own a dispatch reservation already. Hold an
+    // independent resume flag so cancellation cannot open a turn in transition.
+    const ownsReservation = queryGuard.reserve();
     const resumeStart = performance.now();
+    // Keep the outgoing session recoverable until the transition commits.
+    const preResumeSessionId = getSessionId();
+    const preResumeSessionProjectDir = getSessionProjectDir();
+    const preResumeMessages = messagesRef.current;
+    const preResumeMainThreadAgentDefinition = mainThreadAgentDefinitionRef.current;
+    const {
+      agent: preResumeAgentState,
+      agentDefinitions: preResumeAgentDefinitions,
+      standaloneAgentContext: preResumeStandaloneAgentContext,
+      fileHistory: preResumeFileHistory,
+      attribution: preResumeAttribution,
+      todos: preResumeTodos
+    } = store.getState();
+    const preResumeAgentType = getMainThreadAgentType();
+    const preResumeModelOverride = getMainLoopModelOverride();
+    let restoreWorkspace: (() => void) | undefined;
+    let restoreCoordinatorEnv: (() => void) | undefined;
     try {
-      resetAutoCompactTracking();
-      // Deserialize messages to properly clean up the conversation
-      // This filters unresolved tool uses and adds a synthetic assistant message if needed
-      const messages = deserializeMessages(log.messages);
+      // Validate and activate the transcript's conversation mode around the
+      // fallible resume work. The helper restores the prior mode override if
+      // anything inside fails, so the current conversation keeps its own mode.
+      await withCodeModeResumeActivation(log.codeMode, async () => {
+        resetAutoCompactTracking();
+        // Deserialize messages to properly clean up the conversation
+        // This filters unresolved tool uses and adds a synthetic assistant message if needed
+        const messages = deserializeMessages(log.messages);
 
-      // Match coordinator/normal mode to the resumed session
-      if (feature('COORDINATOR_MODE')) {
-        /* eslint-disable @typescript-eslint/no-require-imports */
-        const coordinatorModule = require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js');
-        /* eslint-enable @typescript-eslint/no-require-imports */
-        const warning = coordinatorModule.matchSessionMode(log.mode);
-        if (warning) {
-          // Re-derive agent definitions after mode switch so built-in agents
-          // reflect the new coordinator/normal mode
+        // Match coordinator/normal mode to the resumed session
+        if (feature('COORDINATOR_MODE')) {
+          /* eslint-disable @typescript-eslint/no-require-imports */
+          const coordinatorModule = require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js');
+          /* eslint-enable @typescript-eslint/no-require-imports */
+          const preResumeCoordinatorEnv = process.env.OPENCLAUDE_COORDINATOR_MODE;
+          const warning = coordinatorModule.matchSessionMode(log.mode);
+          if (warning) {
+            restoreCoordinatorEnv = () => {
+              if (preResumeCoordinatorEnv === undefined) {
+                delete process.env.OPENCLAUDE_COORDINATOR_MODE;
+              } else {
+                process.env.OPENCLAUDE_COORDINATOR_MODE = preResumeCoordinatorEnv;
+              }
+            };
+            // Re-derive agent definitions after mode switch so built-in agents
+            // reflect the new coordinator/normal mode
+            /* eslint-disable @typescript-eslint/no-require-imports */
+            const {
+              getAgentDefinitionsWithOverrides,
+              getActiveAgentsFromList
+            } = require('../tools/AgentTool/loadAgentsDir.js') as typeof import('../tools/AgentTool/loadAgentsDir.js');
+            /* eslint-enable @typescript-eslint/no-require-imports */
+            getAgentDefinitionsWithOverrides.cache.clear?.();
+            const freshAgentDefs = await getAgentDefinitionsWithOverrides(getOriginalCwd());
+            setAppState(prev => ({
+              ...prev,
+              agentDefinitions: {
+                ...freshAgentDefs,
+                allAgents: freshAgentDefs.allAgents,
+                activeAgents: getActiveAgentsFromList(freshAgentDefs.allAgents)
+              }
+            }));
+            messages.push(createSystemMessage(warning, 'warning'));
+          }
+        }
+
+        // Fire SessionEnd hooks for the current session before starting the
+        // resumed one, mirroring the /clear flow in conversation.ts.
+        const sessionEndTimeoutMs = getSessionEndHookTimeoutMs();
+        const { signal, cleanup } = createCombinedAbortSignal(undefined, {
+          timeoutMs: sessionEndTimeoutMs,
+        });
+        try {
+          await executeSessionEndHooks('resume', {
+            getAppState: () => store.getState(),
+            setAppState,
+            signal,
+            timeoutMs: sessionEndTimeoutMs
+          });
+        } finally {
+          cleanup();
+        }
+
+        // Process session start hooks for resume
+        const hookMessages = await processSessionStartHooks('resume', {
+          sessionId,
+          agentType: mainThreadAgentDefinitionRef.current?.agentType,
+          model: mainLoopModel
+        });
+
+        // Append hook messages to the conversation
+        messages.push(...hookMessages);
+        // Prepare hydrated messages and optional compaction before changing
+        // session identity or working directories. Reconstruction is in memory.
+        const replacements = contentReplacementStateRef.current && entrypoint !== 'fork'
+          ? reconstructContentReplacementState(messages, log.contentReplacements ?? [])
+          : contentReplacementStateRef.current;
+        const resumedMessages = withCodeModeStartupNotice(messages);
+        const hydratedMessages = replacements
+          ? applyToolResultReplacementsToMessages(resumedMessages, replacements.replacements)
+          : resumedMessages;
+        let compactPending: { tokenCount: number; model: string; messages: MessageType[] } | null = null;
+        if (feature('RESUME_COMPACT_PROMPT')) {
+          const { shouldPromptCompactOnResume } = await import('../services/compact/resumeCompactPrompt.js');
+          if (shouldPromptCompactOnResume(hydratedMessages, mainLoopModel, false)) {
+            const tokenCount = (await import('../utils/tokens.js')).tokenCountWithEstimation(hydratedMessages);
+            compactPending = { tokenCount, model: mainLoopModel, messages: hydratedMessages };
+          }
+        }
+        const { renameRecordingForSession } = await import('../utils/asciicast.js');
+
+        // For forks, generate a new plan slug and copy the plan content so the
+        // original and forked sessions don't clobber each other's plan files.
+        // For regular resumes, reuse the original session's plan slug.
+        if (entrypoint === 'fork') {
+          void copyPlanForFork(log, asSessionId(sessionId));
+        } else {
+          void copyPlanForResume(log, asSessionId(sessionId));
+        }
+
+        // Restore agent setting from the resumed conversation
+        // Always reset to the new session's values (or clear if none),
+        // matching the standaloneAgentContext pattern below
+        const {
+          agentDefinition: restoredAgent
+        } = restoreAgentFromSession(
+          log.agentSetting,
+          initialMainThreadAgentDefinition,
+          store.getState().agentDefinitions
+        );
+        setMainThreadAgentDefinition(restoredAgent);
+        setAppState(prev => ({
+          ...prev,
+          agent: restoredAgent?.agentType
+        }));
+
+        // Restore standalone agent context from the resumed conversation
+        // Always reset to the new session's values (or clear if none)
+        setAppState(prev => ({
+          ...prev,
+          standaloneAgentContext: computeStandaloneAgentContext(log.agentName, log.agentColor)
+        }));
+        void updateSessionName(log.agentName);
+
+        // Restore read file state from the message history
+        const resumedReadCwd = log.projectPath ?? getOriginalCwd();
+
+        // Clear any active loading state (no queryId since we're not in a query)
+        resetLoadingState();
+        setAbortController(null);
+        interruptionCorrectionTracker.handleSessionChange();
+
+        // Get target session's costs BEFORE saving current session
+        // (saveCurrentSessionCosts overwrites the config, so we need to read first)
+        const targetSessionCosts = getStoredSessionCosts(sessionId);
+
+        // Save current session's costs before switching to avoid losing accumulated costs
+        saveCurrentSessionCosts();
+
+        // Switch session (id + project dir atomically). fullPath may point to
+        // a different project (cross-worktree, /branch); null derives from
+        // current originalCwd.
+        switchSession(asSessionId(sessionId), log.fullPath ? dirname(log.fullPath) : null);
+        // Rename asciicast recording to match the resumed session ID
+        await renameRecordingForSession();
+        await resetSessionFilePointer();
+
+        // Clear then restore session metadata so it's re-appended on exit via
+        // reAppendSessionMetadata. clearSessionMetadata must be called first:
+        // restoreSessionMetadata only sets-if-truthy, so without the clear,
+        // a session without an agent name would inherit the previous session's
+        // cached name and write it to the wrong transcript on first message.
+        clearSessionMetadata();
+        restoreSessionMetadata(log);
+        // Resumed sessions shouldn't re-title from mid-conversation context
+        // (same reasoning as the useRef seed), and the previous session's
+        // Haiku title shouldn't carry over.
+        haikuTitleAttemptedRef.current = true;
+        setHaikuTitle(undefined);
+
+        // Exit any worktree a prior /resume entered, then cd into the one
+        // this session was in. Without the exit, resuming from worktree B
+        // to non-worktree C leaves cwd/currentWorktreeSession stale;
+        // resuming B→C where C is also a worktree fails entirely
+        // (getCurrentWorktreeSession guard blocks the switch).
+        //
+        // Skipped for /branch: forkLog doesn't carry worktreeSession, so
+        // this would kick the user out of a worktree they're still working
+        // in. Same fork skip as processResumedConversation for the adopt,
+        // fork materializes its own file via recordTranscript on REPL mount.
+        if (entrypoint !== 'fork') {
+          restoreWorkspace = captureResumeWorkspace();
+          exitRestoredWorktree();
+          restoreWorktreeForResume(log.worktreeSession);
+          adoptResumedSessionFile();
+          void restoreRemoteAgentTasks({
+            abortController: new AbortController(),
+            getAppState: () => store.getState(),
+            setAppState
+          });
+        } else {
+          // Fork: same re-persist as /clear (conversation.ts). The clear
+          // above wiped currentSessionWorktree, forkLog doesn't carry it,
+          // and the process is still in the same worktree.
+          const ws = getCurrentWorktreeSession();
+          if (ws) saveWorktreeState(ws);
+        }
+
+        // Persist the current mode so future resumes know what mode this session was in
+        if (feature('COORDINATOR_MODE')) {
           /* eslint-disable @typescript-eslint/no-require-imports */
           const {
-            getAgentDefinitionsWithOverrides,
-            getActiveAgentsFromList
-          } = require('../tools/AgentTool/loadAgentsDir.js') as typeof import('../tools/AgentTool/loadAgentsDir.js');
+            saveMode
+          } = require('../utils/sessionStorage.js');
+          const {
+            isCoordinatorMode
+          } = require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js');
           /* eslint-enable @typescript-eslint/no-require-imports */
-          getAgentDefinitionsWithOverrides.cache.clear?.();
-          const freshAgentDefs = await getAgentDefinitionsWithOverrides(getOriginalCwd());
-          setAppState(prev => ({
-            ...prev,
-            agentDefinitions: {
-              ...freshAgentDefs,
-              allAgents: freshAgentDefs.allAgents,
-              activeAgents: getActiveAgentsFromList(freshAgentDefs.allAgents)
-            }
-          }));
-          messages.push(createSystemMessage(warning, 'warning'));
+          saveMode(isCoordinatorMode() ? 'coordinator' : 'normal');
         }
-      }
 
-      // Fire SessionEnd hooks for the current session before starting the
-      // resumed one, mirroring the /clear flow in conversation.ts.
-      const sessionEndTimeoutMs = getSessionEndHookTimeoutMs();
-      const { signal, cleanup } = createCombinedAbortSignal(undefined, {
-        timeoutMs: sessionEndTimeoutMs,
-      });
-      try {
-        await executeSessionEndHooks('resume', {
-          getAppState: () => store.getState(),
-          setAppState,
-          signal,
-          timeoutMs: sessionEndTimeoutMs
-        });
-      } finally {
-        cleanup();
-      }
-
-      // Process session start hooks for resume
-      const hookMessages = await processSessionStartHooks('resume', {
-        sessionId,
-        agentType: mainThreadAgentDefinition?.agentType,
-        model: mainLoopModel
-      });
-
-      // Append hook messages to the conversation
-      messages.push(...hookMessages);
-      // For forks, generate a new plan slug and copy the plan content so the
-      // original and forked sessions don't clobber each other's plan files.
-      // For regular resumes, reuse the original session's plan slug.
-      if (entrypoint === 'fork') {
-        void copyPlanForFork(log, asSessionId(sessionId));
-      } else {
-        void copyPlanForResume(log, asSessionId(sessionId));
-      }
-
-      // Restore file history and attribution state from the resumed conversation
-      restoreSessionStateFromLog(log, setAppState);
-      if (log.fileHistorySnapshots) {
-        void copyFileHistoryForResume(log);
-      }
-
-      // Restore agent setting from the resumed conversation
-      // Always reset to the new session's values (or clear if none),
-      // matching the standaloneAgentContext pattern below
-      const {
-        agentDefinition: restoredAgent
-      } = restoreAgentFromSession(log.agentSetting, initialMainThreadAgentDefinition, agentDefinitions);
-      setMainThreadAgentDefinition(restoredAgent);
-      setAppState(prev => ({
-        ...prev,
-        agent: restoredAgent?.agentType
-      }));
-
-      // Restore standalone agent context from the resumed conversation
-      // Always reset to the new session's values (or clear if none)
-      setAppState(prev => ({
-        ...prev,
-        standaloneAgentContext: computeStandaloneAgentContext(log.agentName, log.agentColor)
-      }));
-      void updateSessionName(log.agentName);
-
-      // Restore read file state from the message history
-      restoreReadFileState(messages, log.projectPath ?? getOriginalCwd());
-
-      // Clear any active loading state (no queryId since we're not in a query)
-      resetLoadingState();
-      setAbortController(null);
-      setConversationId(sessionId);
-
-      // Get target session's costs BEFORE saving current session
-      // (saveCurrentSessionCosts overwrites the config, so we need to read first)
-      const targetSessionCosts = getStoredSessionCosts(sessionId);
-
-      // Save current session's costs before switching to avoid losing accumulated costs
-      saveCurrentSessionCosts();
-
-      // Reset cost state for clean slate before restoring target session
-      resetCostState();
-
-      // Switch session (id + project dir atomically). fullPath may point to
-      // a different project (cross-worktree, /branch); null derives from
-      // current originalCwd.
-      switchSession(asSessionId(sessionId), log.fullPath ? dirname(log.fullPath) : null);
-      // Rename asciicast recording to match the resumed session ID
-      const {
-        renameRecordingForSession
-      } = await import('../utils/asciicast.js');
-      await renameRecordingForSession();
-      await resetSessionFilePointer();
-
-      // Clear then restore session metadata so it's re-appended on exit via
-      // reAppendSessionMetadata. clearSessionMetadata must be called first:
-      // restoreSessionMetadata only sets-if-truthy, so without the clear,
-      // a session without an agent name would inherit the previous session's
-      // cached name and write it to the wrong transcript on first message.
-      clearSessionMetadata();
-      restoreSessionMetadata(log);
-      // Resumed sessions shouldn't re-title from mid-conversation context
-      // (same reasoning as the useRef seed), and the previous session's
-      // Haiku title shouldn't carry over.
-      haikuTitleAttemptedRef.current = true;
-      setHaikuTitle(undefined);
-
-      // Exit any worktree a prior /resume entered, then cd into the one
-      // this session was in. Without the exit, resuming from worktree B
-      // to non-worktree C leaves cwd/currentWorktreeSession stale;
-      // resuming B→C where C is also a worktree fails entirely
-      // (getCurrentWorktreeSession guard blocks the switch).
-      //
-      // Skipped for /branch: forkLog doesn't carry worktreeSession, so
-      // this would kick the user out of a worktree they're still working
-      // in. Same fork skip as processResumedConversation for the adopt —
-      // fork materializes its own file via recordTranscript on REPL mount.
-      if (entrypoint !== 'fork') {
-        exitRestoredWorktree();
-        restoreWorktreeForResume(log.worktreeSession);
-        adoptResumedSessionFile();
-        void restoreRemoteAgentTasks({
-          abortController: new AbortController(),
-          getAppState: () => store.getState(),
-          setAppState
-        });
-      } else {
-        // Fork: same re-persist as /clear (conversation.ts). The clear
-        // above wiped currentSessionWorktree, forkLog doesn't carry it,
-        // and the process is still in the same worktree.
-        const ws = getCurrentWorktreeSession();
-        if (ws) saveWorktreeState(ws);
-      }
-
-      // Persist the current mode so future resumes know what mode this session was in
-      if (feature('COORDINATOR_MODE')) {
-        /* eslint-disable @typescript-eslint/no-require-imports */
-        const {
-          saveMode
-        } = require('../utils/sessionStorage.js');
-        const {
-          isCoordinatorMode
-        } = require('../coordinator/coordinatorMode.js') as typeof import('../coordinator/coordinatorMode.js');
-        /* eslint-enable @typescript-eslint/no-require-imports */
-        saveMode(isCoordinatorMode() ? 'coordinator' : 'normal');
-      }
-
-      // Restore target session's costs from the data we read earlier
-      if (targetSessionCosts) {
-        setCostStateForRestore(targetSessionCosts);
-      }
-
-      // Reconstruct replacement state for the resumed session. Runs after
-      // setSessionId so any NEW replacements post-resume write to the
-      // resumed session's tool-results dir. Gated on ref.current: the
-      // initial mount already read the feature flag, so we don't re-read
-      // it here (mid-session flag flips stay unobservable in both
-      // directions).
-      //
-      // Skipped for in-session /branch: the existing ref is already correct
-      // (branch preserves tool_use_ids), so there's no need to reconstruct.
-      // createFork() does write content-replacement entries to the forked
-      // JSONL with the fork's sessionId, so `claude -r {forkId}` also works.
-      if (contentReplacementStateRef.current && entrypoint !== 'fork') {
-        contentReplacementStateRef.current = reconstructContentReplacementState(messages, log.contentReplacements ?? []);
-      }
-      const hydratedMessages = contentReplacementStateRef.current ? applyToolResultReplacementsToMessages(messages, contentReplacementStateRef.current.replacements) : messages;
-
-      // Reset messages to the provided initial messages
-      // Use a callback to ensure we're not dependent on stale state
-      setMessages(() => hydratedMessages);
-
-      // Clear any active tool JSX
-      setToolJSX(null);
-
-      // Clear input to ensure no residual state
-      setInputValue('');
-
-      // Prompt to compact if the resumed session is large
-      if (feature('RESUME_COMPACT_PROMPT')) {
-        const { shouldPromptCompactOnResume } = await import('../services/compact/resumeCompactPrompt.js');
-        if (shouldPromptCompactOnResume(hydratedMessages, mainLoopModel, false)) {
-          const tokenCount = (await import('../utils/tokens.js')).tokenCountWithEstimation(hydratedMessages);
-          setResumeCompactPending({ tokenCount, model: mainLoopModel, messages: hydratedMessages });
+        restoreSessionStateFromLog(log, setAppState);
+        restoreReadFileState(messages, resumedReadCwd);
+        if (log.fileHistorySnapshots) {
+          void copyFileHistoryForResume(log);
         }
-      }
 
-      logEvent('tengu_session_resumed', {
-        entrypoint: entrypoint as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        success: true,
-        resume_duration_ms: Math.round(performance.now() - resumeStart)
+        // Restore target session's costs from the data we read earlier
+        resetCostState();
+        if (targetSessionCosts) {
+          setCostStateForRestore(targetSessionCosts);
+        }
+
+        // Publish the prepared conversation after the workspace switch.
+        contentReplacementStateRef.current = replacements;
+        setMessages(() => hydratedMessages);
+        setToolJSX(null);
+        setInputValue('');
+        setResumeCompactPending(compactPending);
+        setConversationId(sessionId);
+
+        logEvent('tengu_session_resumed', {
+          entrypoint: entrypoint as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          success: true,
+          resume_duration_ms: Math.round(performance.now() - resumeStart)
+        });
       });
     } catch (error) {
+      // withCodeModeResumeActivation has already restored the prior mode
+      // override. Roll the session identity and transcript back to the same
+      // prior conversation when the failure happened after they were
+      // published: without this the screen would hold the resumed session's
+      // transcript while the mode (and any later direct-tool turns) belongs
+      // to the prior conversation.
+      restoreCoordinatorEnv?.();
+      try {
+        restoreWorkspace?.();
+      } catch (workspaceError) {
+        logError(workspaceError as Error);
+      }
+      setMainThreadAgentType(preResumeAgentType);
+      setMainLoopModelOverride(preResumeModelOverride);
+      if (getSessionId() !== preResumeSessionId || getSessionProjectDir() !== preResumeSessionProjectDir) {
+        switchSession(preResumeSessionId, preResumeSessionProjectDir);
+        // The forward flow reset the transcript file pointer and may have
+        // adopted the target session's file before the failure. Reset again
+        // so the next write re-resolves the prior session's transcript
+        // instead of appending the prior conversation's records to the
+        // target's file. Best-effort: a failure here must not mask the
+        // original error.
+        try {
+          await resetSessionFilePointer();
+        } catch {
+          // Best-effort rollback; the original error is the one that matters.
+        }
+      }
+      // Agent state is published before the later fallible work as well. Restore
+      // the prior definition and app-state projection synchronously so a failed
+      // resume cannot leave the target agent governing the prior transcript.
+      mainThreadAgentDefinitionRef.current = preResumeMainThreadAgentDefinition;
+      setMainThreadAgentDefinition(preResumeMainThreadAgentDefinition);
+      setAppState(prev => ({
+        ...prev,
+        agent: preResumeAgentState,
+        ...(restoreCoordinatorEnv && { agentDefinitions: preResumeAgentDefinitions }),
+        standaloneAgentContext: preResumeStandaloneAgentContext,
+        fileHistory: preResumeFileHistory,
+        attribution: preResumeAttribution,
+        todos: preResumeTodos
+      }));
+      // Restore unconditionally: React may not have rendered the forward
+      // setMessages yet, so messagesRef can still hold the prior array while
+      // the target transcript update is already queued. A conditional rollback
+      // keyed on messagesRef would miss exactly that failure window.
+      setMessages(() => preResumeMessages);
       logEvent('tengu_session_resumed', {
         entrypoint: entrypoint as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         success: false
       });
       throw error;
+    } finally {
+      resumeInProgressRef.current = false;
+      if (ownsReservation) queryGuard.cancelReservation();
     }
-  }, [resetLoadingState, resetAutoCompactTracking, setAppState]);
+  }, [resetLoadingState, resetAutoCompactTracking, setAppState, queryGuard]);
 
   // Lazy init: useRef(createX()) would call createX on every render and
   // discard the result. LRUCache construction inside FileStateCache is
@@ -2219,7 +2443,7 @@ export function REPL({
     const allowDialogsWithAnimation = !toolJSX || !!toolJSX.shouldContinueAnimation;
     const criticalDialog = resolveCriticalInputDialog({
       sandboxPermissionPending: !!sandboxPermissionRequestQueue[0],
-      toolUseConfirmPending: !!toolUseConfirmQueue[0],
+      toolUseConfirmPending: !!activeToolUseConfirmQueue[0],
       promptPending: !!promptQueue[0],
       workerSandboxPermissionPending: !!workerSandboxPermissions.queue[0],
       elicitationPending: !!elicitation.queue[0],
@@ -2292,7 +2516,14 @@ export function REPL({
     if (was !== now) repinScroll();
     prevDialogRef.current = focusedInputDialog;
   }, [focusedInputDialog, repinScroll]);
-  function onCancel() {
+  // Omitted means a programmatic edit/restore cancellation, which must not arm
+  // correction context because those flows rewind the conversation themselves.
+  function onCancel(
+    isUserInitiated = false,
+    cancelSource: CancelRequestSource | 'programmatic' = 'programmatic',
+    causalEventId?: string,
+  ) {
+    if (resumeInProgressRef.current) return;
     if (focusedInputDialog === 'elicitation') {
       // Elicitation dialog handles its own Escape, and closing it shouldn't affect any loading state.
       return;
@@ -2305,6 +2536,13 @@ export function REPL({
       proactiveModule?.pauseProactive();
     }
     const cancelContext = queryGuard.activeContext;
+    interruptionCorrectionTracker.handleCancellation({
+      isUserInitiated,
+      isRemoteMode: activeRemote.isRemoteMode,
+      hasQueuedNormalPrompt: getCommandQueue().some(
+        isNormalLocalUserPrompt,
+      ),
+    });
     const cancelOperations = queryLifecycleTrackerRef.current.snapshot();
     const completedCancelContext = cancelContext ? {
       ...cancelContext,
@@ -2338,21 +2576,38 @@ export function REPL({
       snapshotOutputTokensForTurn(null);
     }
     if (focusedInputDialog === 'tool-permission') {
-      // Tool use confirm handles the abort signal itself
-      toolUseConfirmQueue[0]?.onAbort();
-      setToolUseConfirmQueue([]);
+      // Each request owns a distinct waiter/controller. Settle every entry
+      // removed by this parent-turn cancellation so background agents do not
+      // remain blocked, while prompts owned by inactive sessions stay queued.
+      abortPendingToolPermissionRequests(activeToolUseConfirmQueue, cancelSource, causalEventId, abortController);
+      const activeEntries = new Set(activeToolUseConfirmQueue);
+      setToolUseConfirmQueue(queue => queue.filter(item => !activeEntries.has(item)));
     } else if (focusedInputDialog === 'prompt') {
       // Reject all pending prompts and clear the queue
       for (const item of promptQueue) {
         item.reject(new Error('Prompt cancelled by user'));
       }
       setPromptQueue([]);
-      abortController?.abort('user-cancel');
+      if (abortController) {
+        requestAbort(abortController, 'user-cancel', {
+          source: cancelSource,
+          causalEventId,
+          subsystem: 'repl',
+          controllerRole: 'query-root',
+        });
+      }
     } else if (activeRemote.isRemoteMode) {
       // Remote mode: send interrupt signal to CCR
       activeRemote.cancelRequest();
     } else {
-      abortController?.abort('user-cancel');
+      if (abortController) {
+        requestAbort(abortController, 'user-cancel', {
+          source: cancelSource,
+          causalEventId,
+          subsystem: 'repl',
+          controllerRole: 'query-root',
+        });
+      }
     }
     if (cancelContext) {
       logQueryLifecycle('abort_acknowledged', cancelContext, formatQueryLifecycleAbortSignalReason('user-cancel'));
@@ -2398,8 +2653,7 @@ export function REPL({
 
   // CancelRequestHandler props - rendered inside KeybindingSetup
   const cancelRequestProps = {
-    setToolUseConfirmQueue,
-    onCancel,
+    onCancel: (source, causalEventId) => onCancel(true, source, causalEventId),
     onAgentsKilled: () => setMessages(prev => [...prev, createAgentsKilledMessage()]),
     isMessageSelectorVisible: isMessageSelectorVisible || !!showBashesDialog,
     screen,
@@ -2579,7 +2833,9 @@ export function REPL({
       // Use setToolUseConfirmQueue callback to get current queue state
       // instead of capturing it in the closure, to avoid stale closure issues
       setToolUseConfirmQueue(currentQueue => {
+        const activeSessionId = getSessionId();
         currentQueue.forEach(item => {
+          if (item.permissionSessionId !== undefined && item.permissionSessionId !== activeSessionId) return;
           void item.recheckPermission();
         });
         return currentQueue;
@@ -2614,25 +2870,36 @@ export function REPL({
     // async as servers connect — the store may have newer MCP state than
     // the closure captured at render time. Also doubles as refreshTools()
     // for mid-query tool list updates.
-    const computeTools = () => {
+    const refreshTools: NonNullable<ProcessUserInputContext['options']['refreshTools']> = options => {
       const state = store.getState();
-      const assembled = assembleToolPool(state.toolPermissionContext, state.mcp.tools);
-      const merged = mergeAndFilterTools(combinedInitialTools, assembled, state.toolPermissionContext.mode);
-      if (!mainThreadAgentDefinition) return merged;
-      return resolveAgentTools(mainThreadAgentDefinition, merged, false, true).resolvedTools;
+      // Reassemble the current built-ins and merge only the startup extras.
+      const { tools } = resolveInteractiveToolPool(initialTools, state.mcp.tools, state.toolPermissionContext, mainThreadAgentDefinition, options);
+      return {
+        tools,
+        replPrimitiveToolNames: tools.some(tool => tool.name === REPL_TOOL_NAME)
+          ? resolveReplPrimitiveNames({
+              primitiveTools: getReplPrimitiveTools(),
+              sessionTools: tools,
+              simpleMode: isEnvTruthy(process.env.OPENCLAUDE_SIMPLE),
+              mainThreadAgent: mainThreadAgentDefinition
+            })
+          : undefined
+      };
     };
     const queryActivity = queryGeneration === undefined ? undefined : {
       registerActivity: (reason: string) => {
         queryGuard.registerActivity(reason, queryGeneration);
       },
-      acquireLease: (input) => queryGuard.acquireLease(input, queryGeneration)
+      acquireLease: (input) => queryGuard.acquireLease(input, queryGeneration),
+      beginUserInteraction: () => queryGuard.beginUserInteraction(queryGeneration),
+      renewHardMaxWindow: () => queryGuard.renewHardMaxWindow(queryGeneration)
     } satisfies ProcessUserInputContext['queryActivity'];
     return {
       abortController,
       ...(queryLifecycle ? { queryLifecycle } : {}),
       options: {
         commands,
-        tools: computeTools(),
+        ...refreshTools(),
         debug,
         verbose: s.verbose,
         mainLoopModel,
@@ -2645,6 +2912,7 @@ export function REPL({
         mcpResources: s.mcp.resources,
         ideInstallationStatus: ideInstallationStatus,
         isNonInteractiveSession: false,
+        permissionSessionId: getSessionId(),
         dynamicMcpConfig,
         theme,
         agentDefinitions: allowedAgentTypes ? {
@@ -2653,7 +2921,7 @@ export function REPL({
         } : s.agentDefinitions,
         customSystemPrompt,
         appendSystemPrompt,
-        refreshTools: computeTools
+        refreshTools
       },
       getAppState: () => store.getState(),
       setAppState,
@@ -2761,64 +3029,167 @@ export function REPL({
       contentReplacementState: contentReplacementStateRef.current,
       syncToolResultReplacements
     };
-  }, [commands, combinedInitialTools, mainThreadAgentDefinition, debug, initialMcpClients, ideInstallationStatus, dynamicMcpConfig, theme, allowedAgentTypes, store, setAppState, reverify, addNotification, setMessages, onChangeDynamicMcpConfig, resume, requestPrompt, disabled, customSystemPrompt, appendSystemPrompt, setConversationId, syncToolResultReplacements, queryGuard]);
+  }, [commands, initialTools, mainThreadAgentDefinition, debug, initialMcpClients, ideInstallationStatus, dynamicMcpConfig, theme, allowedAgentTypes, store, setAppState, reverify, addNotification, setMessages, onChangeDynamicMcpConfig, resume, requestPrompt, disabled, customSystemPrompt, appendSystemPrompt, setConversationId, syncToolResultReplacements, queryGuard]);
 
   // Session backgrounding (Ctrl+B to background/foreground)
   const handleBackgroundQuery = useCallback(() => {
     const backgroundSessionId = getSessionId();
-    // Stop the foreground query so the background one takes over
-    abortController?.abort('background');
-    // Aborting subagents may produce task-completed notifications.
-    // Clear task notifications so the queue processor doesn't immediately
-    // start a new foreground query; forward them to the background session.
-    const removedNotifications = removeByFilter(cmd => cmd.mode === 'task-notification');
-    void (async () => {
-      const toolUseContext = getToolUseContext(messagesRef.current, [], new AbortController(), mainLoopModel);
-      const [defaultSystemPrompt, userContext, systemContext] = await Promise.all([getSystemPrompt(toolUseContext.options.tools, mainLoopModel, Array.from(toolPermissionContext.additionalWorkingDirectories.keys()), toolUseContext.options.mcpClients), getUserContext(), getSystemContext()]);
-      const systemPrompt = buildEffectiveSystemPrompt({
-        mainThreadAgentDefinition,
-        toolUseContext,
-        customSystemPrompt,
-        defaultSystemPrompt,
-        appendSystemPrompt
-      });
-      toolUseContext.renderedSystemPrompt = systemPrompt;
-      const notificationAttachments = await getQueuedCommandAttachments(removedNotifications).catch(() => []);
-      const notificationMessages = notificationAttachments.map(createAttachmentMessage);
-
-      // Deduplicate: if the query loop already yielded a notification into
-      // messagesRef before we removed it from the queue, skip duplicates.
-      // We use prompt text for dedup because source_uuid is not set on
-      // task-notification QueuedCommands (enqueuePendingNotification callers
-      // don't pass uuid), so it would always be undefined.
-      const existingPrompts = new Set<string>();
-      for (const m of messagesRef.current) {
-        if (m.type === 'attachment' && m.attachment.type === 'queued_command' && m.attachment.commandMode === 'task-notification' && typeof m.attachment.prompt === 'string') {
-          existingPrompts.add(m.attachment.prompt);
+    const backgroundSessionTitle = terminalTitle;
+    setBackgroundHandoffPreparing(true);
+    // Transfer the exact per-prompt budget before aborting. Re-resolving the
+    // limit or copying a callback-maintained count here can reset or skew the
+    // cap while the foreground query is winding down.
+    const backgroundHandoff = claimBackgroundTurnBudget(foregroundTurnBudgetRef, backgroundHandoffStartedRef);
+    if (!backgroundHandoff) return;
+    const restoreDeferredMaxTurnsCap = () => {
+      const attemptRestore = (): boolean => {
+        const cap = backgroundHandoff.deferredMaxTurnsCap;
+        if (!cap || !canRestoreDeferredMaxTurnsCap(backgroundHandoff, messagesRef.current)) {
+          return false;
         }
+        backgroundHandoff.deferredMaxTurnsCap = undefined;
+        setMessages(prev => [...prev, createAttachmentMessage({
+          type: 'max_turns_reached',
+          maxTurns: cap.maxTurns,
+          turnCount: cap.turnCount
+        })]);
+        return true;
+      };
+      if (!attemptRestore()) {
+        void backgroundHandoff.settled.then(() => {
+          attemptRestore();
+        });
       }
-      const uniqueNotifications = notificationMessages.filter(m => m.attachment.type === 'queued_command' && (typeof m.attachment.prompt !== 'string' || !existingPrompts.has(m.attachment.prompt)));
-      startBackgroundSession({
-        messages: [...messagesRef.current, ...uniqueNotifications],
-        queryParams: {
-          systemPrompt,
-          userContext,
-          systemContext,
-          canUseTool,
-          toolUseContext,
-          fallbackModel,
-          querySource: getQuerySourceForREPL(),
-          autoCompactTracking: getAutoCompactTrackingForSession(backgroundSessionId),
-          onAutoCompactTrackingChange: tracking => {
-            setAutoCompactTrackingForSession(backgroundSessionId, tracking);
+    };
+    const backgroundSession = startBackgroundSession({
+      prepare: async backgroundAbortController => {
+        // The foreground owns transcript completion. Wait until its abort path
+        // has appended terminal tool results before snapshotting continuation
+        // state, while still honoring a task stop during that wait.
+        const shouldContinue = await waitForForegroundTurnBudgetSettlement(backgroundHandoff, backgroundAbortController.signal);
+        if (shouldContinue === null) {
+          throw backgroundAbortController.signal.reason;
+        }
+        if (!shouldContinue) return null;
+
+        // The foreground is settled, but its QueryGuard will shortly release
+        // and allow a new prompt. Capture this continuation's transcript before
+        // any preparation await can observe that later foreground turn.
+        const settledMessages = [...messagesRef.current];
+        backgroundHandoff.settledTranscriptTailUuid =
+          settledMessages.at(-1)?.uuid ?? null;
+        // Claim main-thread notifications only. Subagent-addressed entries keep
+        // their owner-scoped drain path (QueuedCommand.agentId); issue #2079 is
+        // about configurable interactive turn caps, not queue isolation.
+        const pendingNotifications = removeByFilter(
+          cmd =>
+            cmd.mode === 'task-notification' && cmd.agentId === undefined,
+        );
+        let restorableNotifications = filterClaimedTaskNotificationsForRestore(
+          pendingNotifications,
+          settledMessages,
+        );
+        let notificationOwnershipActive = true;
+        const restoreNotificationsIfUnsent = () => {
+          if (!notificationOwnershipActive) return;
+          notificationOwnershipActive = false;
+          if (restorableNotifications.length > 0) {
+            prepend(restorableNotifications);
           }
-        },
-        description: terminalTitle,
-        setAppState,
-        agentDefinition: mainThreadAgentDefinition
-      });
-    })();
-  }, [abortController, mainLoopModel, toolPermissionContext, mainThreadAgentDefinition, getToolUseContext, customSystemPrompt, appendSystemPrompt, canUseTool, setAppState, getAutoCompactTrackingForSession, setAutoCompactTrackingForSession, fallbackModel]);
+        };
+        try {
+        const toolUseContext = getToolUseContext(settledMessages, [], backgroundAbortController, mainLoopModel);
+        const [defaultSystemPrompt, userContext, systemContext] = await Promise.all([getSystemPrompt(toolUseContext.options.tools, mainLoopModel, Array.from(toolPermissionContext.additionalWorkingDirectories.keys()), toolUseContext.options.mcpClients), getUserContext(), getSystemContext()]).catch(error => {
+          restoreNotificationsIfUnsent();
+          throw error;
+        });
+        if (backgroundAbortController.signal.aborted) {
+          restoreNotificationsIfUnsent();
+          throw backgroundAbortController.signal.reason;
+        }
+        const systemPrompt = buildEffectiveSystemPrompt({
+          mainThreadAgentDefinition,
+          toolUseContext,
+          customSystemPrompt,
+          defaultSystemPrompt,
+          appendSystemPrompt
+        });
+        toolUseContext.renderedSystemPrompt = systemPrompt;
+        const notificationAttachments = await getQueuedCommandAttachments(pendingNotifications).catch(error => {
+          restoreNotificationsIfUnsent();
+          throw error;
+        });
+        if (backgroundAbortController.signal.aborted) {
+          restoreNotificationsIfUnsent();
+          throw backgroundAbortController.signal.reason;
+        }
+        const notificationMessages = notificationAttachments.map(createAttachmentMessage);
+
+        // Deduplicate against settled transcript keys and within the claimed batch.
+        const uniqueNotifications = dedupeQueuedTaskNotifications(
+          settledMessages,
+          notificationMessages,
+        );
+        restorableNotifications = pendingCommandsForEmbeddedNotifications(
+          pendingNotifications,
+          uniqueNotifications,
+        );
+        return {
+          messages: [...settledMessages, ...uniqueNotifications],
+          restoreNotificationsIfUnsent,
+          commitNotificationOwnership: () => {
+            notificationOwnershipActive = false;
+          },
+          queryParams: {
+            systemPrompt,
+            userContext,
+            systemContext,
+            canUseTool,
+            toolUseContext,
+            fallbackModel,
+            turnBudget: backgroundHandoff.budget,
+            querySource: getQuerySourceForREPL(),
+            autoCompactTracking: getAutoCompactTrackingForSession(backgroundSessionId),
+            onAutoCompactTrackingChange: tracking => {
+              setAutoCompactTrackingForSession(backgroundSessionId, tracking);
+            }
+          }
+        };
+        } catch (error) {
+          restoreNotificationsIfUnsent();
+          throw error;
+        }
+      },
+      description: backgroundSessionTitle,
+      setAppState,
+      agentDefinition: mainThreadAgentDefinition,
+      onPreparationError: () => {
+        restoreDeferredMaxTurnsCap();
+        addNotification({
+          key: 'background-session-start-failed',
+          text: 'Could not start the background session. The current request was cancelled.',
+          priority: 'high',
+        });
+      },
+      onContinuationCancelled: restoreDeferredMaxTurnsCap,
+      onRegistered: controller => {
+        setAbortController(current =>
+          current === controller ? null : current,
+        );
+      },
+      onSettled: controller => {
+        setBackgroundHandoffPreparing(false);
+        setAbortController(current =>
+          current === controller ? null : current,
+        );
+      },
+    });
+    // The task is intentionally published only after the foreground settles,
+    // but its controller must be reachable during preparation so Escape can
+    // cancel the handoff before it dispatches a provider request.
+    setAbortController(backgroundSession.abortController);
+    requestBackgroundHandoffAbort(abortController);
+  }, [abortController, mainLoopModel, toolPermissionContext, mainThreadAgentDefinition, getToolUseContext, customSystemPrompt, appendSystemPrompt, canUseTool, setAppState, getAutoCompactTrackingForSession, setAutoCompactTrackingForSession, fallbackModel, setAbortController, addNotification, terminalTitle]);
   const {
     handleBackgroundSession
   } = useSessionBackgrounding({
@@ -2828,6 +3199,48 @@ export function REPL({
     setAbortController,
     onBackgroundQuery: handleBackgroundQuery
   });
+  const idleCompactionAbortRef = useRef<AbortController | null>(null);
+  useIdleCompaction(messages, isLoading || isRemoteSession, async currentMessages => {
+    const idleAbortController = createAbortController();
+    idleCompactionAbortRef.current = idleAbortController;
+    try {
+      const context = getToolUseContext([...currentMessages], [], idleAbortController, mainLoopModel);
+      const postCompact = await runIdleCompaction(currentMessages, context);
+      if (!postCompact || idleAbortController.signal.aborted) return false;
+      // A turn submitted while compaction was in flight replaced the
+      // messages array; drop the stale result instead of clobbering it.
+      if (messagesRef.current !== currentMessages) return false;
+      setMessages(prev => {
+        if (prev !== currentMessages) return prev;
+        // Match the compact-boundary path in onQueryEvent: fullscreen
+        // keeps one compact-interval of pre-boundary scrollback.
+        return isFullscreenEnvEnabled() ? [...getMessagesAfterCompactBoundary(prev, {
+          includeSnipped: true
+        }), ...postCompact] : postCompact;
+      });
+      setAutoCompactTrackingForSession(getSessionId(), undefined);
+      if (feature('PROACTIVE') || feature('KAIROS')) {
+        proactiveModule?.setContextBlocked(false);
+      }
+      setConversationId(randomUUID());
+      addNotification({
+        key: 'idle-compact-notice',
+        text: 'Conversation compacted after a long idle. Turn it off with the "Idle compact" option in /config or by setting "idleCompaction" to false.',
+        priority: 'medium',
+        timeoutMs: 10000
+      });
+      return true;
+    } finally {
+      if (idleCompactionAbortRef.current === idleAbortController) {
+        idleCompactionAbortRef.current = null;
+      }
+    }
+  });
+  // Cancel in-flight idle compaction when a turn starts or the REPL unmounts.
+  useEffect(() => {
+    if (isLoading) idleCompactionAbortRef.current?.abort();
+    return () => idleCompactionAbortRef.current?.abort();
+  }, [isLoading]);
   const onQueryEvent = useCallback((event: Parameters<typeof handleMessageFromStream>[0]) => {
     handleMessageFromStream(event, newMessage => {
       if (isCompactBoundaryMessage(newMessage)) {
@@ -2893,7 +3306,7 @@ export function REPL({
       void removeTranscriptMessage(tombstonedMessage.uuid);
     }, setStreamingThinking, undefined, onStreamingText);
   }, [setMessages, setResponseLength, setStreamMode, setStreamingToolUses, setStreamingThinking, onStreamingText]);
-  const onQueryImpl = useCallback(async (messagesIncludingNewMessages: MessageType[], newMessages: MessageType[], abortController: AbortController, shouldQuery: boolean, additionalAllowedTools: string[], mainLoopModelParam: string, queryGeneration: number, effort?: EffortValue, queryLifecycle?: QueryLifecycleOperationTracker) => {
+  const onQueryImpl = useCallback(async (messagesIncludingNewMessages: MessageType[], newMessages: MessageType[], abortController: AbortController, shouldQuery: boolean, additionalAllowedTools: string[], mainLoopModelParam: string, queryGeneration: number, turnBudget: QueryTurnBudget, effort?: EffortValue, queryLifecycle?: QueryLifecycleOperationTracker, requestOnlyMessages: MessageType[] = [], interruptionCorrectionQueryId?: string, onModelRequestStart?: () => void): Promise<QueryTerminal | undefined> => {
     // Prepare IDE integration for new prompt. Read mcpClients fresh from
     // store — useManageMCPConnections may have populated it since the
     // render that captured this closure (same pattern as computeTools).
@@ -3003,6 +3416,13 @@ export function REPL({
         effortValue: effort
       });
     }
+    // Set blue/cyan spinner color for ultracode mode so the thinking
+    // indicator is visually distinct from regular thinking/ultrathink.
+    const effectiveEffort = effort ?? store.getState().effortValue;
+    if (getDisplayedEffortLevel(mainLoopModelParam, effectiveEffort) === 'ultracode') {
+      setSpinnerColor('ultracode');
+      setSpinnerShimmerColor('ultracodeShimmer');
+    }
     queryCheckpoint('query_context_loading_start');
     const [, , defaultSystemPrompt, baseUserContext, systemContext] = await Promise.all([
       // IMPORTANT: do this after setMessages() above, to avoid UI jank
@@ -3030,8 +3450,19 @@ export function REPL({
     resetTurnToolDuration();
     resetTurnClassifierDuration();
     let expectedAutoCompactTracking = queryAutoCompactTracking;
-    for await (const event of query({
+    const queryGenerator = query({
       messages: messagesIncludingNewMessages,
+      requestOnlyMessages,
+      onModelRequestStart: interruptionCorrectionQueryId
+        ? () => {
+            interruptionCorrectionTracker.bindModelTurn({
+              shouldQuery,
+              isInterruptionCorrectionEligible: true,
+              queryId: interruptionCorrectionQueryId,
+            })
+            onModelRequestStart?.()
+          }
+        : undefined,
       systemPrompt,
       userContext,
       systemContext,
@@ -3039,16 +3470,19 @@ export function REPL({
       toolUseContext,
       querySource: getQuerySourceForREPL(),
       fallbackModel,
+      turnBudget,
       autoCompactTracking: queryAutoCompactTracking,
       onAutoCompactTrackingChange: tracking => {
         if (setAutoCompactTrackingForSessionIfUnchanged(querySessionId, expectedAutoCompactTracking, tracking)) {
           expectedAutoCompactTracking = tracking;
         }
       }
-    })) {
-      queryGuard.registerActivity(`query_event:${event.type}`, queryGeneration);
-      onQueryEvent(event);
-    }
+    });
+    const queryTerminal = await driveQueryEvents(
+      queryGenerator,
+      reason => queryGuard.registerActivity(reason, queryGeneration),
+      onQueryEvent,
+    );
     if (isBuddyEnabled()) {
       void fireCompanionObserver(messagesRef.current, reaction => setAppState(prev => prev.companionReaction === reaction ? prev : {
         ...prev,
@@ -3064,8 +3498,9 @@ export function REPL({
 
     // Signal that a query turn has completed successfully
     await onTurnComplete?.(messagesRef.current);
-  }, [initialMcpClients, resetLoadingState, getToolUseContext, toolPermissionContext, setAppState, customSystemPrompt, onTurnComplete, appendSystemPrompt, canUseTool, mainThreadAgentDefinition, onQueryEvent, sessionTitle, titleDisabled, getAutoCompactTrackingForSession, setAutoCompactTrackingForSession, setAutoCompactTrackingForSessionIfUnchanged, queryGuard]);
-  const onQuery = useCallback(async (newMessages: MessageType[], abortController: AbortController, shouldQuery: boolean, additionalAllowedTools: string[], mainLoopModelParam: string, onBeforeQueryCallback?: (input: string, newMessages: MessageType[]) => Promise<boolean>, input?: string, effort?: EffortValue): Promise<void | false> => {
+    return queryTerminal;
+  }, [initialMcpClients, resetLoadingState, getToolUseContext, toolPermissionContext, setAppState, customSystemPrompt, onTurnComplete, appendSystemPrompt, canUseTool, mainThreadAgentDefinition, onQueryEvent, sessionTitle, titleDisabled, getAutoCompactTrackingForSession, setAutoCompactTrackingForSession, setAutoCompactTrackingForSessionIfUnchanged, queryGuard, interruptionCorrectionTracker]);
+  const onQuery = useCallback(async (newMessages: MessageType[], abortController: AbortController, shouldQuery: boolean, additionalAllowedTools: string[], mainLoopModelParam: string, onBeforeQueryCallback?: (input: string, newMessages: MessageType[]) => Promise<boolean>, input?: string, effort?: EffortValue, isInterruptionCorrectionEligible = false, onModelRequestStart?: () => void): Promise<void | false> => {
     // If this is a teammate, mark them as active when starting a turn
     if (isAgentSwarmsEnabled()) {
       const teamName = getTeamName();
@@ -3081,12 +3516,22 @@ export function REPL({
     // Returns null if already running — no separate check-then-set.
     const lifecycleTracker = queryLifecycleTrackerRef.current;
     const querySource = getQuerySourceForREPL();
-    const startResult = queryGuard.tryStart({
+    if (backgroundHandoffPreparing || resumeInProgressRef.current) {
+      logEvent('tengu_concurrent_onquery_detected', {});
+      newMessages.filter((m): m is UserMessage => m.type === 'user' && !m.isMeta).map(_ => getContentText(_.message.content)).filter(_ => _ !== null).forEach((msg, i) => {
+        enqueue(buildConcurrentRequeuedPrompt(msg, isInterruptionCorrectionEligible));
+        if (i === 0) {
+          logEvent('tengu_concurrent_onquery_enqueued', {});
+        }
+      });
+      return false;
+    }
+    const startResult = tryStartQueryWithConfiguredIdleTimeout(queryGuard, {
       queryId: randomUUID(),
       querySource,
       startedAt: Date.now(),
       getActiveOperations: () => lifecycleTracker.snapshot()
-    });
+    }, process.env, getGlobalConfig().queryIdleTimeoutMs);
     if (startResult === null) {
       logEvent('tengu_concurrent_onquery_detected', {});
 
@@ -3094,10 +3539,7 @@ export function REPL({
       // (e.g. expanded skill content, tick prompts) that should not be
       // replayed as user-visible text.
       newMessages.filter((m): m is UserMessage => m.type === 'user' && !m.isMeta).map(_ => getContentText(_.message.content)).filter(_ => _ !== null).forEach((msg, i) => {
-        enqueue({
-          value: msg,
-          mode: 'prompt'
-        });
+        enqueue(buildConcurrentRequeuedPrompt(msg, isInterruptionCorrectionEligible));
         if (i === 0) {
           logEvent('tengu_concurrent_onquery_enqueued', {});
         }
@@ -3106,10 +3548,38 @@ export function REPL({
     }
     lifecycleTracker.clear();
     const thisGeneration = startResult.generation;
+    backgroundHandoffStartedRef.current = false;
+    const turnBudgetHandoff = createForegroundTurnBudgetHandoff(
+      resolveReplMaxTurnsForSession(maxTurnsProp, {
+        isRemoteSession,
+        directConnectConfig,
+        sshSession,
+      }),
+    );
+    const turnBudget = turnBudgetHandoff.budget;
+    foregroundTurnBudgetRef.current = turnBudgetHandoff;
     const queryContext = startResult.context;
+    registerInterruptionController(abortController, {
+      subsystem: 'repl',
+      controllerRole: 'query-root',
+      queryId: queryContext.queryId,
+      queryGeneration: thisGeneration,
+      querySource: queryContext.querySource,
+    });
+    traceInterruptionEvent('query.started', {
+      subsystem: 'repl',
+      phase: 'running',
+      queryId: queryContext.queryId,
+      queryGeneration: thisGeneration,
+      querySource: queryContext.querySource,
+    });
     logQueryLifecycle('start', queryContext);
     logQueryLifecycle('guard_start', queryContext);
     let didThrow = false;
+    let queryTerminal: QueryTerminal | undefined;
+    let preflightVetoed = false;
+    let modelTurnStarted = false;
+    let hasInterruptionCorrectionRequestOnlyMessage = false;
     try {
       // isLoading is derived from queryGuard — tryStart() above already
       // transitioned dispatching→running, so no setter call needed here.
@@ -3121,8 +3591,19 @@ export function REPL({
       // Idempotent with respect to the end-of-turn reset — double-reset
       // is a no-op.
       resetCurrentTurn();
-      setMessages(oldMessages => [...oldMessages, ...newMessages]);
+      const {
+        persistentMessages,
+        persistentNewMessages,
+        requestOnlyMessages
+      } = buildInterruptionCorrectionMessageViews(messagesRef.current, newMessages);
+      hasInterruptionCorrectionRequestOnlyMessage = requestOnlyMessages.length > 0;
+      setMessages(persistentMessages);
       responseLengthRef.current = 0;
+      setReducedMotionResponseLength(0);
+      if (reducedMotionResponseLengthTimerRef.current) {
+        clearTimeout(reducedMotionResponseLengthTimerRef.current);
+        reducedMotionResponseLengthTimerRef.current = null;
+      }
       if (feature('TOKEN_BUDGET')) {
         const parsedBudget = input ? parseTokenBudget(input) : null;
         snapshotOutputTokensForTurn(parsedBudget ?? getCurrentTurnTokenBudget());
@@ -3132,31 +3613,81 @@ export function REPL({
       lastFlushedStreamingVisibleRef.current = null;
       setStreamingText(null);
 
-      // messagesRef is updated synchronously by the setMessages wrapper
-      // above, so it already includes newMessages from the append at the
-      // top of this try block.  No reconstruction needed, no waiting for
-      // React's scheduler (previously cost 20-56ms per prompt; the 56ms
-      // case was a GC pause caught during the await).
-      const latestMessages = messagesRef.current;
+      // Request-only context is passed separately to query(), so compaction,
+      // tools, transcript logging, later turns, and resume never persist it.
+      const latestMessages = persistentMessages;
       if (input) {
-        await mrOnBeforeQuery(input, latestMessages, newMessages.length);
+        await mrOnBeforeQuery(input, latestMessages, persistentNewMessages.length);
       }
 
       // Pass full conversation history to callback
       if (onBeforeQueryCallback && input) {
         const shouldProceed = await onBeforeQueryCallback(input, latestMessages);
         if (!shouldProceed) {
-          return;
+          // No provider request owns this reminder when preflight vetoes
+          // the turn. Return false so handlePromptSubmit restores it for
+          // the next eligible correction prompt.
+          preflightVetoed = true;
         }
       }
-      await onQueryImpl(latestMessages, newMessages, abortController, shouldQuery, additionalAllowedTools, mainLoopModelParam, thisGeneration, effort, lifecycleTracker);
+      if (!preflightVetoed) {
+        modelTurnStarted = true;
+        queryTerminal = await onQueryImpl(latestMessages, persistentNewMessages, abortController, shouldQuery, additionalAllowedTools, mainLoopModelParam, thisGeneration, turnBudget, effort, lifecycleTracker, requestOnlyMessages, isInterruptionCorrectionEligible ? queryContext.queryId : undefined, onModelRequestStart);
+      }
+      if (preflightVetoed) {
+        return false;
+      }
     } catch (error) {
       didThrow = true;
+      // A preflight failure happens before any provider request owns this
+      // request-only reminder, so keep it for the next eligible correction.
+      if (!modelTurnStarted && hasInterruptionCorrectionRequestOnlyMessage) {
+        interruptionCorrectionTracker.restoreReminder();
+      }
       throw error;
     } finally {
+      // The ref is only an ownership marker for the currently foregrounded
+      // prompt. A background handoff already captured the budget object, so
+      // clear the ref on every terminal path without disturbing a newer query.
+      const shouldContinueBackground =
+        shouldContinueBackgroundAfterForegroundQuery({
+          didThrow,
+          preflightVetoed,
+          abortReason: abortController.signal.reason,
+          queryTerminal,
+        });
+      if (shouldContinueBackground) {
+        const deferredCap = computeDeferredMaxTurnsCapForBackgroundHandoff(abortController.signal.reason, queryTerminal, turnBudget.maxTurns, turnBudget.turnsStarted);
+        if (deferredCap) {
+          turnBudgetHandoff.deferredMaxTurnsCap = deferredCap;
+          turnBudgetHandoff.settledTranscriptTailUuid =
+            messagesRef.current.at(-1)?.uuid ?? null;
+        }
+      }
+      releaseForegroundTurnBudget(foregroundTurnBudgetRef, backgroundHandoffStartedRef, turnBudgetHandoff, shouldContinueBackground);
+      // A provider response can hand off to tools before the assistant turn
+      // finishes. Keep correction ownership through that work (and retries),
+      // then clear it only when this query reaches its terminal cleanup.
+      interruptionCorrectionTracker.finishModelTurn(queryContext.queryId);
       const terminalReason = getQueryTerminalReason(abortController.signal, didThrow);
+      const terminalOutcome = getQueryTerminalOutcome(abortController.signal, didThrow);
       const abortReason = getAbortReasonLabel(abortController.signal.reason);
       const activeOperations = lifecycleTracker.snapshot();
+      traceInterruptionEvent('query.terminal', {
+        subsystem: 'repl',
+        phase: terminalReason,
+        outcome: terminalOutcome,
+        queryId: queryContext.queryId,
+        queryGeneration: thisGeneration,
+        querySource: queryContext.querySource,
+        reason: abortController.signal.reason,
+        causalEventId: getInterruptionSignalAbortEventId(
+          abortController.signal,
+        ),
+        activeApiCallCount: activeOperations.apiCalls.length,
+        activeToolUseCount: activeOperations.toolUses.length,
+      });
+      if (abortController.signal.aborted) flushInterruptionTrace('query_terminal');
       const completedContext = {
         ...queryContext,
         terminalReason,
@@ -3264,7 +3795,9 @@ export function REPL({
         // reads false at the idle prompt. Without this, the stale non-aborted
         // controller makes ctrl+c fire onCancel() (aborting nothing) instead of
         // propagating to the double-press exit flow.
-        setAbortController(null);
+        setAbortController(current =>
+          current === abortController ? null : current,
+        );
       } else {
         const guardCompletedContext = queryGuard.lastContext;
         if ((guardCompletedContext?.terminalReason === 'query-timeout' || guardCompletedContext?.terminalReason === 'hard-max-query-timeout') && guardCompletedContext.queryGeneration === thisGeneration) {
@@ -3301,12 +3834,14 @@ export function REPL({
             // The submit is being undone — undo its history entry too,
             // otherwise Up-arrow shows the restored text twice.
             removeLastFromHistory();
-            restoreMessageSyncRef.current(lastUserMsg);
+            restoreMessageSyncRef.current(lastUserMsg, {
+              preserveInterruptionCorrectionReminder: true
+            });
           }
         }
       }
     }
-  }, [onQueryImpl, setAppState, resetLoadingState, queryGuard, mrOnBeforeQuery, mrOnTurnComplete]);
+  }, [onQueryImpl, setAppState, resetLoadingState, queryGuard, mrOnBeforeQuery, mrOnTurnComplete, maxTurnsProp, isRemoteSession, directConnectConfig, sshSession, backgroundHandoffPreparing]);
 
   // Handle initial message (from CLI args or plan mode exit with context clear)
   // This effect runs when isLoading becomes false and there's a pending message
@@ -3396,6 +3931,8 @@ export function REPL({
           setCursorOffset: () => { },
           clearBuffer: () => { },
           resetHistory: () => { }
+        }, undefined, {
+          allowInterruptionCorrection: false
         });
       } else {
         // Plan messages or complex content (images, etc.) - send directly to model
@@ -3424,7 +3961,11 @@ export function REPL({
   }, options?: {
     fromKeybinding?: boolean;
     slashCommandOverride?: Command;
+    allowInterruptionCorrection?: boolean;
+    inputModeOverride?: PromptInputMode;
   }) => {
+    if (resumeInProgressRef.current) return;
+    const effectiveInputMode = options?.inputModeOverride ?? inputMode;
     // Re-pin scroll to bottom on submit so the user always sees the new
     // exchange (matches OpenCode's auto-scroll behavior).
     repinScroll();
@@ -3570,8 +4111,8 @@ export function REPL({
     // controls treatment: "dialog" (blocking), "hint" (notification), "off".
     {
       const willowMode = getFeatureValue_CACHED_MAY_BE_STALE('tengu_willow_mode', 'off');
-      const idleThresholdMin = Number(process.env.CLAUDE_CODE_IDLE_THRESHOLD_MINUTES ?? 75);
-      const tokenThreshold = Number(process.env.CLAUDE_CODE_IDLE_TOKEN_THRESHOLD ?? 100_000);
+      const idleThresholdMin = Number(process.env.OPENCLAUDE_IDLE_THRESHOLD_MINUTES ?? 75);
+      const tokenThreshold = Number(process.env.OPENCLAUDE_IDLE_TOKEN_THRESHOLD ?? 100_000);
       if (willowMode !== 'off' && !getGlobalConfig().idleReturnDismissed && !skipIdleCheckRef.current && !speculationAccept && !input.trim().startsWith('/') && lastQueryCompletionTimeRef.current > 0 && getTotalInputTokens() >= tokenThreshold) {
         const idleMs = Date.now() - lastQueryCompletionTimeRef.current;
         const idleMinutes = idleMs / 60_000;
@@ -3594,12 +4135,12 @@ export function REPL({
     // Skip history for keybinding-triggered commands (user didn't type the command).
     if (!options?.fromKeybinding) {
       addToHistory({
-        display: speculationAccept ? input : prependModeCharacterToInput(input, inputMode),
+        display: speculationAccept ? input : prependModeCharacterToInput(input, effectiveInputMode),
         pastedContents: speculationAccept ? {} : pastedContents
       });
       // Add the just-submitted command to the front of the ghost-text
       // cache so it's suggested immediately (not after the 60s TTL).
-      if (inputMode === 'bash') {
+      if (effectiveInputMode === 'bash') {
         prependToShellHistoryCache(input.trim());
       }
     }
@@ -3638,13 +4179,20 @@ export function REPL({
       setInputMode('prompt');
       setIDESelection(undefined);
       setSubmitCount(_ => _ + 1);
+      if (isBuddyEnabled() && !isSlashCommand && effectiveInputMode === 'prompt') {
+        // Change token for the companion's signature action (one Enter = one
+        // shot; queued messages intentionally don't re-fire on dequeue).
+        // Real prompts only — slash commands and bash lines aren't "sending
+        // a message" and shouldn't launch projectiles.
+        setAppState(prev => ({ ...prev, companionShotAt: Date.now() }));
+      }
       helpers.clearBuffer();
       tipPickedThisTurnRef.current = false;
 
       // Show the placeholder in the same React batch as setInputValue('').
       // Skip for slash/bash (they have their own echo), speculation and remote
       // mode (both setMessages directly with no gap to bridge).
-      if (!isSlashCommand && inputMode === 'prompt' && !speculationAccept && !activeRemote.isRemoteMode) {
+      if (!isSlashCommand && effectiveInputMode === 'prompt' && !speculationAccept && !activeRemote.isRemoteMode) {
         setUserInputOnProcessing(input);
         // showSpinner includes userInputOnProcessing, so the spinner appears
         // on this render. Reset timing refs now (before queryGuard.reserve()
@@ -3771,7 +4319,7 @@ export function REPL({
       helpers,
       queryGuard,
       isExternalLoading,
-      mode: inputMode,
+      mode: effectiveInputMode,
       commands,
       onInputChange: setInputValue,
       setPastedContents,
@@ -3792,6 +4340,9 @@ export function REPL({
       addNotification,
       setMessages,
       slashCommandOverride: options?.slashCommandOverride,
+      allowInterruptionCorrection: options?.allowInterruptionCorrection,
+      takeInterruptionCorrectionReminder,
+      restoreInterruptionCorrectionReminder,
       // Read via ref so streamMode can be dropped from onSubmit deps —
       // handlePromptSubmit only uses it for debug log + telemetry event.
       streamMode: streamModeRef.current,
@@ -3822,16 +4373,20 @@ export function REPL({
     // messages array in downstream closures (PromptInput, handleAutoRunIssue).
     // Heap analysis showed ~9 REPL scopes and ~15 messages array versions
     // accumulating after #20174/#20175, all traced to this dep.
-    mainLoopModel, pastedContents, ideSelection, setUserInputOnProcessing, setAbortController, addNotification, onQuery, stashedPrompt, setStashedPrompt, setAppState, onBeforeQuery, canUseTool, remoteSession, setMessages, awaitPendingHooks, repinScroll]);
+    mainLoopModel, pastedContents, ideSelection, setUserInputOnProcessing, setAbortController, addNotification, onQuery, stashedPrompt, setStashedPrompt, setAppState, onBeforeQuery, canUseTool, remoteSession, setMessages, awaitPendingHooks, repinScroll, takeInterruptionCorrectionReminder, restoreInterruptionCorrectionReminder]);
 
   // Callback for when user submits input while viewing a teammate's transcript
   const onAgentSubmit = useCallback(async (input: string, task: InProcessTeammateTaskState | LocalAgentTaskState, helpers: PromptInputHelpers) => {
     if (isLocalAgentTask(task)) {
-      appendMessageToLocalAgent(task.id, createUserMessage({
-        content: input
-      }), setAppState);
       if (task.status === 'running') {
-        queuePendingMessage(task.id, input, setAppState);
+        if (!queuePendingMessage(task.id, input, setAppState)) {
+          addNotification({
+            key: `agent-finishing-${task.id}`,
+            jsx: <Text color="warning">Agent is finishing its output. Please retry after it completes.</Text>,
+            priority: 'low'
+          });
+          return; // Keep the typed input for retry; it has not been delivered.
+        }
       } else {
         void resumeAgentBackground({
           agentId: task.id,
@@ -3849,6 +4404,9 @@ export function REPL({
           });
         });
       }
+      appendMessageToLocalAgent(task.id, createUserMessage({
+        content: input
+      }), setAppState);
     } else {
       injectUserMessageToTeammate(task.id, input, setAppState);
     }
@@ -3926,17 +4484,20 @@ export function REPL({
   // Does NOT touch the prompt input. Index is computed from messagesRef (always
   // fresh via the setMessages wrapper) so callers don't need to worry about
   // stale closures.
-  const rewindConversationTo = useCallback((message: UserMessage) => {
+  const rewindConversationTo = useCallback((message: UserMessage, {
+    preserveInterruptionCorrectionReminder = false
+  }: {
+    preserveInterruptionCorrectionReminder?: boolean;
+  } = {}) => {
     const prev = messagesRef.current;
-    const messageIndex = prev.lastIndexOf(message);
-    if (messageIndex === -1) return;
+    const messageIndex = applyInterruptionCorrectionAutoRestore(prev, message, setMessages, interruptionCorrectionTracker, preserveInterruptionCorrectionReminder);
+    if (messageIndex === null) return;
     logEvent('tengu_conversation_rewind', {
       preRewindMessageCount: prev.length,
       postRewindMessageCount: messageIndex,
       messagesRemoved: prev.length - messageIndex,
       rewindToMessageIndex: messageIndex
     });
-    setMessages(prev.slice(0, messageIndex));
     resetAutoCompactTracking();
     // Careful, this has to happen after setMessages
     setConversationId(randomUUID());
@@ -3975,13 +4536,15 @@ export function REPL({
         generationRequestId: null
       }
     }));
-  }, [setMessages, resetAutoCompactTracking, setAppState]);
+  }, [setMessages, resetAutoCompactTracking, setAppState, interruptionCorrectionTracker, setConversationId]);
 
   // Synchronous rewind + input population. Used directly by auto-restore on
   // interrupt (so React batches with the abort's setMessages → single render,
   // no flicker). MessageSelector wraps this in setImmediate via handleRestoreMessage.
-  const restoreMessageSync = useCallback((message: UserMessage) => {
-    rewindConversationTo(message);
+  const restoreMessageSync = useCallback((message: UserMessage, options?: {
+    preserveInterruptionCorrectionReminder?: boolean;
+  }) => {
+    rewindConversationTo(message, options);
     const r = textForResubmit(message);
     if (r) {
       setInputValue(r.text);
@@ -4007,7 +4570,7 @@ export function REPL({
         setPastedContents(newPastedContents);
       }
     }
-  }, [rewindConversationTo, setInputValue]);
+  }, [rewindConversationTo, setInputValue, setInputMode]);
   restoreMessageSyncRef.current = restoreMessageSync;
 
   // MessageSelector path: defer via setImmediate so the "Interrupted" message
@@ -4157,9 +4720,11 @@ export function REPL({
       canUseTool,
       addNotification,
       setMessages,
+      takeInterruptionCorrectionReminder,
+      restoreInterruptionCorrectionReminder,
       queuedCommands
     });
-  }, [queryGuard, commands, setToolJSX, getToolUseContext, messages, mainLoopModel, ideSelection, setUserInputOnProcessing, canUseTool, setAbortController, onQuery, addNotification, setAppState, onBeforeQuery]);
+  }, [queryGuard, commands, setToolJSX, getToolUseContext, messages, mainLoopModel, ideSelection, setUserInputOnProcessing, canUseTool, setAbortController, onQuery, addNotification, setAppState, onBeforeQuery, takeInterruptionCorrectionReminder, restoreInterruptionCorrectionReminder]);
   useQueueProcessor({
     executeQueuedInput,
     hasActiveLocalJsxUI: isShowingLocalJSXCommand,
@@ -4223,9 +4788,9 @@ export function REPL({
     const willowMode: string = getFeatureValue_CACHED_MAY_BE_STALE('tengu_willow_mode', 'off');
     if (willowMode !== 'hint' && willowMode !== 'hint_v2') return;
     if (getGlobalConfig().idleReturnDismissed) return;
-    const tokenThreshold = Number(process.env.CLAUDE_CODE_IDLE_TOKEN_THRESHOLD ?? 100_000);
+    const tokenThreshold = Number(process.env.OPENCLAUDE_IDLE_TOKEN_THRESHOLD ?? 100_000);
     if (getTotalInputTokens() < tokenThreshold) return;
-    const idleThresholdMs = Number(process.env.CLAUDE_CODE_IDLE_THRESHOLD_MINUTES ?? 75) * 60_000;
+    const idleThresholdMs = Number(process.env.OPENCLAUDE_IDLE_THRESHOLD_MINUTES ?? 75) * 60_000;
     const elapsed = Date.now() - lastQueryCompletionTime;
     const remaining = idleThresholdMs - elapsed;
     const timer = setTimeout((lqct, addNotif, msgsRef, mode, hintRef) => {
@@ -4333,7 +4898,7 @@ export function REPL({
   // (e.g. from a chat UI client via UDS).
   useEffect(() => {
     if (queuedCommands.some(cmd => cmd.priority === 'now')) {
-      abortControllerRef.current?.abort('interrupt');
+      requestPriorityNowAbort(abortControllerRef);
     }
   }, [queuedCommands]);
 
@@ -4745,7 +5310,8 @@ export function REPL({
   // agent — displayedMessages is a different array there, and onAgentSubmit
   // doesn't use the placeholder anyway.
   const placeholderText = userInputOnProcessing && !viewedAgentTask && displayedMessages.length <= userInputBaselineRef.current ? userInputOnProcessing : undefined;
-  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' ? <PermissionRequest key={toolUseConfirmQueue[0]?.toolUseID} onDone={() => setToolUseConfirmQueue(([_, ...tail]) => tail)} onReject={handleQueuedCommandOnCancel} toolUseConfirm={toolUseConfirmQueue[0]!} toolUseContext={getToolUseContext(messages, messages, abortController ?? createAbortController(), mainLoopModel)} verbose={verbose} workerBadge={toolUseConfirmQueue[0]?.workerBadge} setStickyFooter={isFullscreenEnvEnabled() ? setPermissionStickyFooter : undefined} /> : null;
+  const activeToolUseConfirm = activeToolUseConfirmQueue[0];
+  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' ? <PermissionRequest key={`${activeToolUseConfirm?.permissionSessionId ?? 'legacy'}:${activeToolUseConfirm?.toolUseContext.agentId ?? 'root'}:${activeToolUseConfirm?.toolUseID}`} onDone={() => setToolUseConfirmQueue(queue => queue.filter(item => item !== activeToolUseConfirm))} onReject={handleQueuedCommandOnCancel} toolUseConfirm={activeToolUseConfirm!} toolUseContext={getToolUseContext(messages, messages, abortController ?? createAbortController(), mainLoopModel)} verbose={verbose} workerBadge={activeToolUseConfirm?.workerBadge} setStickyFooter={isFullscreenEnvEnabled() ? setPermissionStickyFooter : undefined} /> : null;
 
   // Narrow terminals: companion collapses to a one-liner that REPL stacks
   // on its own row (above input in fullscreen, below in scrollback) instead
@@ -4796,7 +5362,7 @@ export function REPL({
         jumpToNew(scrollRef.current);
       }} scrollable={<>
         <TeammateViewHeader />
-        <Messages messages={displayedMessages} tools={tools} commands={renderCommands} verbose={verbose} toolJSX={toolJSX} toolUseConfirmQueue={toolUseConfirmQueue} inProgressToolUseIDs={viewedTeammateTask ? viewedTeammateTask.inProgressToolUseIDs ?? new Set() : inProgressToolUseIDs} isMessageSelectorVisible={isMessageSelectorVisible} conversationId={conversationId} screen={screen} streamingToolUses={streamingToolUses} showAllInTranscript={showAllInTranscript} agentDefinitions={agentDefinitions} onOpenRateLimitOptions={handleOpenRateLimitOptions} isLoading={isLoading} streamingText={isLoading && !viewedAgentTask ? visibleStreamingText : null} isBriefOnly={viewedAgentTask ? false : isBriefOnly} unseenDivider={viewedAgentTask ? undefined : unseenDivider} scrollRef={isFullscreenEnvEnabled() ? scrollRef : undefined} trackStickyPrompt={isFullscreenEnvEnabled() ? true : undefined} cursor={cursor} setCursor={setCursor} cursorNavRef={cursorNavRef} />
+        <Messages messages={displayedMessages} tools={tools} commands={renderCommands} verbose={verbose} toolJSX={toolJSX} toolUseConfirmQueue={activeToolUseConfirmQueue} inProgressToolUseIDs={viewedTeammateTask ? viewedTeammateTask.inProgressToolUseIDs ?? new Set() : inProgressToolUseIDs} isMessageSelectorVisible={isMessageSelectorVisible} conversationId={conversationId} screen={screen} streamingToolUses={streamingToolUses} showAllInTranscript={showAllInTranscript} agentDefinitions={agentDefinitions} onOpenRateLimitOptions={handleOpenRateLimitOptions} isLoading={isLoading} streamingText={isLoading && !viewedAgentTask ? visibleStreamingText : null} isBriefOnly={viewedAgentTask ? false : isBriefOnly} isFocusView={viewedAgentTask || isBriefOnly ? false : focusViewOn} unseenDivider={viewedAgentTask ? undefined : unseenDivider} scrollRef={isFullscreenEnvEnabled() ? scrollRef : undefined} trackStickyPrompt={isFullscreenEnvEnabled() ? true : undefined} cursor={cursor} setCursor={setCursor} cursorNavRef={cursorNavRef} />
         <AwsAuthStatusBox />
         {/* Hide the processing placeholder while a modal is showing —
                   it would sit at the last visible transcript row right above
@@ -4812,7 +5378,7 @@ export function REPL({
         </Box>}
         {feature('WEB_BROWSER_TOOL') ? WebBrowserPanelModule && <WebBrowserPanelModule.WebBrowserPanel /> : null}
         <Box flexGrow={1} />
-        {showSpinner && <SpinnerWithVerb mode={streamMode} spinnerTip={spinnerTip} responseLengthRef={responseLengthRef} overrideMessage={spinnerMessage} spinnerSuffix={stopHookSpinnerSuffix ?? activeToolSpinnerSuffix} verbose={verbose} loadingStartTimeRef={loadingStartTimeRef} totalPausedMsRef={totalPausedMsRef} pauseStartTimeRef={pauseStartTimeRef} overrideColor={spinnerColor} overrideShimmerColor={spinnerShimmerColor} hasActiveTools={inProgressToolUseIDs.size > 0} leaderIsIdle={!isLoading} />}
+        {showSpinner && <SpinnerWithVerb mode={streamMode} spinnerTip={spinnerTip} responseLengthRef={responseLengthRef} responseLength={reducedMotion ? reducedMotionResponseLength : undefined} overrideMessage={spinnerMessage} spinnerSuffix={stopHookSpinnerSuffix ?? activeToolSpinnerSuffix} verbose={verbose} loadingStartTimeRef={loadingStartTimeRef} totalPausedMsRef={totalPausedMsRef} pauseStartTimeRef={pauseStartTimeRef} overrideColor={spinnerColor} overrideShimmerColor={spinnerShimmerColor} hasActiveTools={inProgressToolUseIDs.size > 0} leaderIsIdle={!isLoading} />}
         {/* Permanently mounted: it observes the isLoading transition to flash
             `✓ Done` for ~1.5s. Suppressed wherever another element owns the
             row or the user's attention. */}
@@ -4821,7 +5387,7 @@ export function REPL({
         {!showSpinner && !isLoading && !userInputOnProcessing && !hasRunningTeammates && isBriefOnly && !viewedAgentTask && <BriefIdleStatus />}
         {isFullscreenEnvEnabled() && <PromptInputQueuedCommands />}
       </>} bottom={<Box flexDirection={isBuddyEnabled() && companionNarrow ? 'column' : 'row'} width="100%" alignItems={isBuddyEnabled() && companionNarrow ? undefined : 'flex-end'}>
-        {isBuddyEnabled() && companionNarrow && isFullscreenEnvEnabled() && companionVisible ? <CompanionSprite /> : null}
+        {isBuddyEnabled() && companionNarrow && isFullscreenEnvEnabled() && companionVisible ? <CompanionSprite moodClock={companionMoodClock} /> : null}
         <Box flexDirection="column" flexGrow={1}>
           {permissionStickyFooter}
           {/* Immediate local-jsx commands (/btw, /sandbox, /assistant,
@@ -5136,10 +5702,10 @@ export function REPL({
             {/* Frustration-triggered transcript sharing prompt */}
             {frustrationDetection.state !== 'closed' && <FeedbackSurvey state={frustrationDetection.state} lastResponse={null} handleSelect={() => { }} handleTranscriptSelect={frustrationDetection.handleTranscriptSelect} inputValue={inputValue} setInputValue={setInputValue} />}
             {showIssueFlagBanner && <IssueFlagBanner />}
-            { }
+            {isBuddyEnabled() && companionVisible && !companionNarrow && <CompanionActionFX />}
             <PromptInput debug={debug} ideSelection={ideSelection} isLocalJSXCommandActive={isShowingLocalJSXCommand} getToolUseContext={getToolUseContext} toolPermissionContext={toolPermissionContext} setToolPermissionContext={setToolPermissionContext} apiKeyStatus={apiKeyStatus} commands={renderCommands} agents={agentDefinitions.activeAgents} isLoading={isLoading} onExit={handleExit} verbose={verbose} messages={messages} onAutoUpdaterResult={setAutoUpdaterResult} autoUpdaterResult={autoUpdaterResult} input={inputValue} onInputChange={setInputValue} mode={inputMode} onModeChange={setInputMode} stashedPrompt={stashedPrompt} setStashedPrompt={setStashedPrompt} submitCount={submitCount} onShowMessageSelector={handleShowMessageSelector} onMessageActionsEnter={
               // Works during isLoading — edit cancels first; uuid selection survives appends.
-              feature('MESSAGE_ACTIONS') && isFullscreenEnvEnabled() && !disableMessageActions ? enterMessageActions : undefined} mcpClients={mcpClients} pastedContents={pastedContents} setPastedContents={setPastedContents} vimMode={vimMode} setVimMode={setVimMode} showBashesDialog={showBashesDialog} setShowBashesDialog={setShowBashesDialog} onSubmit={onSubmit} onAgentSubmit={onAgentSubmit} isSearchingHistory={isSearchingHistory} setIsSearchingHistory={setIsSearchingHistory} helpOpen={isHelpOpen} setHelpOpen={setIsHelpOpen} insertTextRef={feature('VOICE_MODE') ? insertTextRef : undefined} voiceInterimRange={voice.interimRange} />
+              feature('MESSAGE_ACTIONS') && isFullscreenEnvEnabled() && !disableMessageActions ? enterMessageActions : undefined} mcpClients={mcpClients} pastedContents={pastedContents} setPastedContents={setPastedContents} vimMode={vimMode} setVimMode={setVimMode} showBashesDialog={showBashesDialog} setShowBashesDialog={setShowBashesDialog} onSubmit={onSubmit} onAgentSubmit={onAgentSubmit} isSearchingHistory={isSearchingHistory} setIsSearchingHistory={setIsSearchingHistory} helpOpen={isHelpOpen} setHelpOpen={setIsHelpOpen} insertTextRef={feature('VOICE_MODE') ? insertTextRef : undefined} voiceInterimRange={voice.interimRange} ultracodeActive={isUltracode} />
             <SessionBackgroundHint onBackgroundSession={handleBackgroundSession} isLoading={isLoading} />
           </>}
           {cursor &&
@@ -5167,23 +5733,8 @@ export function REPL({
             }
             const newAbortController = createAbortController();
             const context = getToolUseContext(compactMessages, [], newAbortController, mainLoopModel);
-            const appState = context.getAppState();
-            const defaultSysPrompt = await getSystemPrompt(context.options.tools, context.options.mainLoopModel, Array.from(appState.toolPermissionContext.additionalWorkingDirectories.keys()), context.options.mcpClients);
-            const systemPrompt = buildEffectiveSystemPrompt({
-              mainThreadAgentDefinition: undefined,
-              toolUseContext: context,
-              customSystemPrompt: context.options.customSystemPrompt,
-              defaultSystemPrompt: defaultSysPrompt,
-              appendSystemPrompt: context.options.appendSystemPrompt
-            });
-            const [userContext, systemContext] = await Promise.all([getUserContext(), getSystemContext()]);
-            const result = await partialCompactConversation(compactMessages, messageIndex, context, {
-              systemPrompt,
-              userContext,
-              systemContext,
-              toolUseContext: context,
-              forkContextMessages: compactMessages
-            }, feedback, direction);
+            const cacheSafeParams = await getCacheSafeParams(context, compactMessages);
+            const result = await partialCompactConversation(compactMessages, messageIndex, context, cacheSafeParams, feedback, direction);
             const kept = result.messagesToKeep ?? [];
             const ordered = direction === 'up_to' ? [...result.summaryMessages, ...kept] : [...kept, ...result.summaryMessages];
             const postCompact = [result.boundaryMarker, ...ordered, ...result.attachments, ...result.hookResults];
@@ -5229,7 +5780,7 @@ export function REPL({
             setMessageSelectorPreselect(undefined);
           }} />}
         </Box>
-        {isBuddyEnabled() && !(companionNarrow && isFullscreenEnvEnabled()) && companionVisible ? <CompanionSprite /> : null}
+        {isBuddyEnabled() && !(companionNarrow && isFullscreenEnvEnabled()) && companionVisible ? <CompanionSprite moodClock={companionMoodClock} /> : null}
       </Box>} />
     </MCPConnectionManager>
   </KeybindingSetup>;

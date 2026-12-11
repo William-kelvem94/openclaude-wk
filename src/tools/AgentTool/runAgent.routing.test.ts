@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import type { ToolUseContext } from '../../Tool.js'
+import type { AppState } from '../../state/AppStateStore.js'
+import { snapshotEnv } from '../../test/envSnapshot.js'
+import { createToolFixture } from '../../test/toolFixtures.js'
+import { asSessionId } from '../../types/ids.js'
+import { z } from 'zod/v4'
+import { getSessionId, switchSession } from '../../bootstrap/state.js'
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
@@ -8,7 +14,7 @@ import {
   createFileStateCacheWithSizeLimit,
   READ_FILE_STATE_CACHE_SIZE,
 } from '../../utils/fileStateCache.js'
-import { createUserMessage } from '../../utils/messages.js'
+import { createAssistantMessage, createUserMessage } from '../../utils/messages.js'
 import {
   resetSettingsCache,
 } from '../../utils/settings/settingsCache.js'
@@ -41,9 +47,11 @@ describe('runAgent provider routing', () => {
   beforeEach(async () => {
     await acquireSharedMutationLock('tools/AgentTool/runAgent.routing.test.ts')
     resetSettingsCache()
-    actualSettingsModule ??= await import(
-      `../../utils/settings/settings.ts?runAgentRoutingSettingsActual=${Date.now()}-${Math.random()}`
-    )
+    actualSettingsModule ??= {
+      ...await import(
+        `../../utils/settings/settings.ts?runAgentRoutingSettingsActual=${Date.now()}-${Math.random()}`
+      ),
+    }
     settingsForTest = {}
     mock.module('../../utils/settings/settings.js', () => ({
       ...actualSettingsModule!,
@@ -112,6 +120,111 @@ describe('runAgent provider routing', () => {
     expect(parentContext.options.mainLoopModel).toBe('parent-model')
     expect(parentContext.options.providerOverride).toBeUndefined()
     expect(parentContext.getAppState().mainLoopModel).toBe('parent-model')
+  })
+
+  test.each([false, true])('matches the REPL Agent binding to the direct child grant with wildcard %s', async wildcard => {
+    const restoreEnv = snapshotEnv(['OPENCLAUDE_SIMPLE'], { clear: true })
+    try {
+      const { AgentTool } = await import('./AgentTool.js')
+      const { REPLTool } = await import('../REPLTool/REPLTool.js')
+      const runAgent = await importRunAgent()
+      const stop = new Error('stop after capturing child context')
+      let childContext: ToolUseContext | undefined
+      const iterator = runAgent({
+        agentDefinition: {
+          ...createAgentDefinition(),
+          tools: wildcard ? ['*'] : ['REPL', 'Agent'],
+        },
+        promptMessages: [createUserMessage({ content: 'inspect tool bindings' })],
+        toolUseContext: createToolUseContext('parent-model'),
+        canUseTool: async () => ({ behavior: 'allow' }),
+        isAsync: false,
+        querySource: 'agent:builtin:general-purpose',
+        availableTools: [AgentTool, REPLTool],
+        onCacheSafeParams: params => {
+          childContext = params.toolUseContext
+          throw stop
+        },
+      })
+
+      await expect(iterator.next()).rejects.toBe(stop)
+      if (!childContext) throw new Error('Expected the resolved child context')
+      expect(childContext.options.tools).toContain(REPLTool)
+      expect(childContext.options.tools.includes(AgentTool)).toBe(wildcard)
+      const result = await REPLTool.call(
+        { code: 'return typeof Agent' },
+        childContext,
+        async () => ({ behavior: 'allow' }),
+        createAssistantMessage({ content: [] }),
+        undefined,
+      )
+      expect(result.data).toMatchObject({
+        status: 'completed',
+        result: wildcard ? 'function' : 'undefined',
+      })
+    } finally {
+      restoreEnv()
+    }
+  })
+
+  test.each([
+    ['direct Read', ['Read'], ['Read'], ['Read'], undefined, true, false],
+    ['wildcard', ['*'], ['Read'], ['REPL'], ['Read'], true, false],
+    ['empty parent grant', ['*'], [], ['REPL'], [], true, false],
+    ['narrower child grant', ['REPL', 'Write'], ['Read'], ['REPL'], [], true, false],
+    ['direct Write outside the parent grant', ['Write'], ['Read'], [], undefined, true, false],
+    ['nested direct Read', ['Read'], ['Read'], ['Read'], undefined, false, false],
+    ['nested direct Write outside the parent grant', ['Write'], ['Read'], [], undefined, false, false],
+    ['nested direct Read denied by policy', ['Read'], ['Read'], [], undefined, false, true],
+  ] as const)('resolves the foreground fork tool grant for %s', async (
+    _name, childGrant, parentGrant, expectedTools, expectedPrimitives,
+    hasRefresh, denyRead,
+  ) => {
+    const { REPLTool } = await import('../REPLTool/REPLTool.js')
+    const { getForkedCommandToolPool } = await import('./runAgent.js')
+    const read = createToolFixture(z.object({}), { name: 'Read' })
+    const write = createToolFixture(z.object({}), { name: 'Write' })
+    const refreshTools = mock(() => ({ tools: [read, write] }))
+    const parent = createToolUseContext('parent-model')
+    parent.options.tools = [REPLTool]
+    if (hasRefresh) parent.options.refreshTools = refreshTools
+    parent.options.replPrimitiveToolNames = parentGrant
+    if (denyRead) {
+      const state = parent.getAppState()
+      parent.getAppState = () => ({
+        ...state,
+        toolPermissionContext: {
+          ...state.toolPermissionContext,
+          alwaysDenyRules: { session: ['Read'] },
+        },
+      })
+    }
+    const agentDefinition = { ...createAgentDefinition(), tools: [...childGrant] }
+    const runAgent = await importRunAgent()
+    const stop = new Error('stop after capturing child context')
+    let childOptions: ToolUseContext['options'] | undefined
+    const iterator = runAgent({
+      agentDefinition,
+      promptMessages: [createUserMessage({ content: 'Inspect the selected tool pool' })],
+      toolUseContext: parent,
+      canUseTool: async () => ({ behavior: 'allow' }),
+      isAsync: false,
+      querySource: 'agent:custom',
+      ...getForkedCommandToolPool(agentDefinition, parent),
+      onCacheSafeParams: params => {
+        childOptions = params.toolUseContext.options
+        throw stop
+      },
+    })
+
+    await expect(iterator.next()).rejects.toBe(stop)
+    expect(childOptions?.tools.map(tool => tool.name)).toEqual([...expectedTools])
+    expect(childOptions?.replPrimitiveToolNames).toEqual(expectedPrimitives)
+    if (hasRefresh && expectedTools[0] !== 'REPL') {
+      expect(refreshTools).toHaveBeenCalledWith({ forceDirectToolInventory: true })
+    } else {
+      expect(refreshTools).not.toHaveBeenCalled()
+    }
   })
 
   test('rejects disallowed routed models before building child context', async () => {
@@ -232,6 +345,237 @@ describe('runAgent provider routing', () => {
 
     expect(capturedContext?.queryLifecycle).toBeUndefined()
     expect(queryLifecycle.snapshot()).toEqual({ apiCalls: [], toolUses: [] })
+  })
+
+  test('keeps root dontAsk authoritative over an async agent mode', async () => {
+    const runAgent = await importRunAgent()
+    for (const permissionMode of [
+      'acceptEdits',
+      'bubble',
+      'bypassPermissions',
+    ] as const) {
+      const parentContext = createToolUseContext('parent-model')
+      const parentState = parentContext.getAppState()
+      parentContext.getAppState = () => ({
+        ...parentState,
+        toolPermissionContext: {
+          ...parentState.toolPermissionContext,
+          mode: 'dontAsk',
+        },
+      })
+      const stop = new Error(`stop after ${permissionMode}`)
+      let capturedContext: ToolUseContext | undefined
+      const generator = runAgent({
+        agentDefinition: {
+          ...createAgentDefinition(),
+          permissionMode,
+        },
+        promptMessages: [createUserMessage({ content: 'inspect this' })],
+        toolUseContext: parentContext,
+        canUseTool: async () => ({ behavior: 'allow' }),
+        isAsync: true,
+        querySource: 'agent:builtin:general-purpose',
+        availableTools: [],
+        onCacheSafeParams: params => {
+          capturedContext = params.toolUseContext
+          throw stop
+        },
+      })
+
+      await expect(generator.next()).rejects.toBe(stop)
+      expect(
+        capturedContext?.getAppState().toolPermissionContext
+          .shouldAvoidPermissionPrompts,
+      ).toBe(true)
+      expect(capturedContext?.getAppState().toolPermissionContext.mode).toBe(
+        'dontAsk',
+      )
+    }
+  })
+
+  test('keeps root dontAsk authoritative through a nested agent context', async () => {
+    const parentContext = createToolUseContext('parent-model')
+    const transformedState = parentContext.getAppState()
+    const rootState = {
+      ...transformedState,
+      toolPermissionContext: {
+        ...transformedState.toolPermissionContext,
+        mode: 'dontAsk' as const,
+      },
+    }
+    parentContext.getRootAppState = () => rootState
+    parentContext.options.permissionSessionId = asSessionId('session-a')
+    const stop = new Error('stop after cache-safe params')
+    let capturedContext: ToolUseContext | undefined
+    const runAgent = await importRunAgent()
+
+    const generator = runAgent({
+      agentDefinition: {
+        ...createAgentDefinition(),
+        permissionMode: 'acceptEdits',
+      },
+      promptMessages: [createUserMessage({ content: 'inspect this' })],
+      toolUseContext: parentContext,
+      canUseTool: async () => ({ behavior: 'allow' }),
+      isAsync: true,
+      querySource: 'agent:builtin:general-purpose',
+      availableTools: [],
+      onCacheSafeParams: params => {
+        capturedContext = params.toolUseContext
+        throw stop
+      },
+    })
+
+    await expect(generator.next()).rejects.toBe(stop)
+    expect(
+      capturedContext?.getAppState().toolPermissionContext
+        .shouldAvoidPermissionPrompts,
+    ).toBe(true)
+    expect(capturedContext?.getAppState().toolPermissionContext.mode).toBe(
+      'dontAsk',
+    )
+    expect(capturedContext?.options.permissionSessionId).toBe(
+      asSessionId('session-a'),
+    )
+  })
+
+  test('keeps the origin permission state after the active session switches', async () => {
+    const originSessionId = getSessionId()
+    const parentContext = createToolUseContext('parent-model')
+    parentContext.options.permissionSessionId = originSessionId
+    const initialState = parentContext.getAppState()
+    const originState = {
+      ...initialState,
+      toolPermissionContext: {
+        ...initialState.toolPermissionContext,
+        mode: 'dontAsk' as const,
+      },
+    }
+    let liveState: AppState = originState
+    parentContext.getAppState = () => liveState
+    const stop = new Error('stop after cache-safe params')
+    let capturedContext: ToolUseContext | undefined
+    const runAgent = await importRunAgent()
+
+    try {
+      const generator = runAgent({
+        agentDefinition: createAgentDefinition(),
+        promptMessages: [createUserMessage({ content: 'inspect this' })],
+        toolUseContext: parentContext,
+        canUseTool: async () => ({ behavior: 'allow' }),
+        isAsync: true,
+        querySource: 'agent:builtin:general-purpose',
+        availableTools: [],
+        onCacheSafeParams: params => {
+          capturedContext = params.toolUseContext
+          throw stop
+        },
+      })
+
+      await expect(generator.next()).rejects.toBe(stop)
+      switchSession(asSessionId('session-b'))
+      liveState = {
+        ...originState,
+        toolPermissionContext: {
+          ...originState.toolPermissionContext,
+          mode: 'fullAccess',
+        },
+      }
+
+      expect(capturedContext?.getAppState().toolPermissionContext.mode).toBe(
+        'dontAsk',
+      )
+      expect(
+        capturedContext?.getRootAppState?.().toolPermissionContext.mode,
+      ).toBe('dontAsk')
+    } finally {
+      switchSession(originSessionId)
+    }
+  })
+
+  test('seeds a delayed run from the captured origin permission state', async () => {
+    const originSessionId = getSessionId()
+    const parentContext = createToolUseContext('parent-model')
+    parentContext.options.permissionSessionId = originSessionId
+    const baseState = parentContext.getAppState()
+    const originAppState: AppState = {
+      ...baseState,
+      toolPermissionContext: {
+        ...baseState.toolPermissionContext,
+        mode: 'default',
+      },
+    }
+    const originRootState: AppState = {
+      ...originAppState,
+      toolPermissionContext: {
+        ...originAppState.toolPermissionContext,
+        mode: 'dontAsk',
+      },
+    }
+    let liveAppState = originAppState
+    let liveRootState = originRootState
+    parentContext.getAppState = () => liveAppState
+    parentContext.getRootAppState = () => liveRootState
+    const permissionSessionState = {
+      appState: liveAppState,
+      rootAppState: liveRootState,
+    }
+    const stop = new Error('stop after cache-safe params')
+    let capturedContext: ToolUseContext | undefined
+    const runAgent = await importRunAgent()
+
+    try {
+      const generator = runAgent({
+        agentDefinition: createAgentDefinition(),
+        promptMessages: [createUserMessage({ content: 'inspect this' })],
+        toolUseContext: parentContext,
+        canUseTool: async () => ({ behavior: 'allow' }),
+        isAsync: true,
+        querySource: 'agent:builtin:general-purpose',
+        availableTools: [],
+        permissionSessionState,
+        onCacheSafeParams: params => {
+          capturedContext = params.toolUseContext
+          throw stop
+        },
+      })
+
+      switchSession(asSessionId('session-b'))
+      liveAppState = {
+        ...originAppState,
+        toolPermissionContext: {
+          ...originAppState.toolPermissionContext,
+          mode: 'fullAccess',
+        },
+      }
+      liveRootState = liveAppState
+
+      await expect(generator.next()).rejects.toBe(stop)
+      expect(capturedContext?.getAppState().toolPermissionContext.mode).toBe(
+        'dontAsk',
+      )
+      expect(
+        capturedContext?.getRootAppState?.().toolPermissionContext.mode,
+      ).toBe('dontAsk')
+
+      switchSession(originSessionId)
+      liveAppState = {
+        ...originAppState,
+        toolPermissionContext: {
+          ...originAppState.toolPermissionContext,
+          mode: 'acceptEdits',
+        },
+      }
+      liveRootState = liveAppState
+      expect(capturedContext?.getAppState().toolPermissionContext.mode).toBe(
+        'acceptEdits',
+      )
+      expect(
+        capturedContext?.getRootAppState?.().toolPermissionContext.mode,
+      ).toBe('acceptEdits')
+    } finally {
+      switchSession(originSessionId)
+    }
   })
 })
 

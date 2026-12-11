@@ -646,6 +646,45 @@ describe('resolveOutOfProcessTeammateProviderFromCliArgs', () => {
     expect(result?.model).toBe('gpt-4o')
   })
 
+  test.each([
+    [
+      ['--model', 'deepseek-chat', '--model', 'gpt-4o'],
+      'gpt-4o',
+    ],
+    [
+      ['--model=deepseek-chat', '--model', 'gpt-4o'],
+      'gpt-4o',
+    ],
+    [
+      ['--model', 'gpt-4o', '--', '--model', 'deepseek-chat'],
+      'gpt-4o',
+    ],
+    [
+      [
+        '--model',
+        'deepseek-chat',
+        'aimlapi',
+        'topup',
+        '--model',
+        'gpt-4o',
+      ],
+      'deepseek-chat',
+    ],
+  ])('routes the effective CLI model from %j', (modelArgs, expectedModel) => {
+    const result = resolveOutOfProcessTeammateProviderFromCliArgs(
+      [
+        '--agent-name',
+        'worker-a',
+        '--team-name',
+        'review-team',
+        ...modelArgs,
+      ],
+      baseSettings,
+    )
+
+    expect(result?.model).toBe(expectedModel)
+  })
+
   test('does not route non-teammate CLI processes', () => {
     expect(
       resolveOutOfProcessTeammateProviderFromCliArgs(
@@ -695,14 +734,16 @@ describe('resolveOutOfProcessTeammateProviderFromCliArgs', () => {
 describe('applyAgentProviderOverrideToEnv', () => {
   test('switches a spawned teammate process to OpenAI-compatible routing', () => {
     const env: Record<string, string | undefined> = {
-      CLAUDE_CODE_USE_GEMINI: '1',
-      CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED: '1',
-      CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID: 'saved-gemini',
+      OPENCLAUDE_USE_GEMINI: '1',
+      OPENCLAUDE_USE_GEMINI_VERTEX: '1',
+      OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED: '1',
+      OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID: 'saved-gemini',
       GEMINI_MODEL: 'gemini-parent',
       GEMINI_API_KEY: 'gemini-key',
       ANTHROPIC_MODEL: 'claude-parent',
       ANTHROPIC_API_KEY: 'anthropic-key',
       OPENAI_API_BASE: 'https://old.example/v1',
+      OPENAI_AZURE_STYLE: '1',
       OPENAI_AUTH_HEADER: 'X-Old-Key',
     }
 
@@ -715,19 +756,64 @@ describe('applyAgentProviderOverrideToEnv', () => {
       env,
     )
 
-    expect(env.CLAUDE_CODE_USE_OPENAI).toBe('1')
+    expect(env.OPENCLAUDE_USE_OPENAI).toBe('1')
     expect(env.OPENAI_MODEL).toBe('deepseek-chat')
     expect(env.OPENAI_BASE_URL).toBe('https://api.deepseek.com/v1')
     expect(env.OPENAI_API_KEY).toBe('sk-ds')
-    expect(env.CLAUDE_CODE_USE_GEMINI).toBeUndefined()
-    expect(env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED).toBeUndefined()
-    expect(env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID).toBeUndefined()
+    expect(env.OPENCLAUDE_USE_GEMINI).toBeUndefined()
+    expect(env.OPENCLAUDE_USE_GEMINI_VERTEX).toBeUndefined()
+    expect(env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED).toBeUndefined()
+    expect(env.OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID).toBeUndefined()
     expect(env.GEMINI_MODEL).toBeUndefined()
     expect(env.ANTHROPIC_MODEL).toBeUndefined()
     expect(env.OPENAI_API_BASE).toBeUndefined()
+    expect(env.OPENAI_AZURE_STYLE).toBeUndefined()
     expect(env.OPENAI_AUTH_HEADER).toBeUndefined()
     expect(env.GEMINI_API_KEY).toBe('gemini-key')
     expect(env.ANTHROPIC_API_KEY).toBe('anthropic-key')
+  })
+
+  test('materializes a Command Code override with its configured dedicated key', () => {
+    const env: Record<string, string | undefined> = {
+      CMD_API_KEY: 'stale-parent-key',
+      COMMANDCODE_API_KEY: 'stale-fallback-key',
+      COMMAND_CODE_API_KEY: 'stale-official-key',
+    }
+
+    applyAgentProviderOverrideToEnv(
+      {
+        model: 'deepseek/deepseek-v4-flash',
+        baseURL: 'https://api.commandcode.ai/provider/v1',
+        apiKey: 'configured-agent-key',
+      },
+      env,
+    )
+
+    expect(env.OPENAI_API_KEY).toBe('configured-agent-key')
+    expect(env.CMD_API_KEY).toBe('configured-agent-key')
+    expect(env.COMMANDCODE_API_KEY).toBeUndefined()
+    expect(env.COMMAND_CODE_API_KEY).toBeUndefined()
+  })
+
+  test('clears inherited Command Code keys for unrelated overrides', () => {
+    const env: Record<string, string | undefined> = {
+      CMD_API_KEY: 'stale-parent-key',
+      COMMANDCODE_API_KEY: 'stale-fallback-key',
+      COMMAND_CODE_API_KEY: 'stale-official-key',
+    }
+
+    applyAgentProviderOverrideToEnv(
+      {
+        model: 'deepseek-chat',
+        baseURL: 'https://api.deepseek.com/v1',
+        apiKey: 'configured-agent-key',
+      },
+      env,
+    )
+
+    expect(env.CMD_API_KEY).toBeUndefined()
+    expect(env.COMMANDCODE_API_KEY).toBeUndefined()
+    expect(env.COMMAND_CODE_API_KEY).toBeUndefined()
   })
 })
 
@@ -789,3 +875,20 @@ describe('resolveAgentRunModelRouting: in-process teammate route identity', () =
     })
   })
 })
+
+test.each([undefined, 'parent-orca-key'])(
+  'spawned Orca override owns its key with ambient %s', ambient => {
+    const env: NodeJS.ProcessEnv = { ORCAROUTER_API_KEY: ambient }
+    applyAgentProviderOverrideToEnv({
+      model: 'openai/gpt-5.5', baseURL: 'https://api.orcarouter.ai/v1',
+      apiKey: 'configured-agent-key',
+    }, env)
+    expect(env.ORCAROUTER_API_KEY).toBe('configured-agent-key')
+    expect(env.OPENAI_API_KEY).toBe('configured-agent-key')
+    applyAgentProviderOverrideToEnv({
+      model: 'custom', baseURL: 'https://custom.example/v1', apiKey: 'custom-key',
+    }, env)
+    expect(env.ORCAROUTER_API_KEY).toBeUndefined()
+    expect(env.OPENAI_API_KEY).toBe('custom-key')
+  },
+)

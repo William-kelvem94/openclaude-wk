@@ -1,3 +1,4 @@
+import type { SDKPermissionRequestMessage, SDKPermissionTimeoutMessage } from '../../src/entrypoints/sdk/shared.js'
 import { describe, test, expect, vi } from 'bun:test'
 import { z } from 'zod/v4'
 import {
@@ -23,7 +24,7 @@ const sdkAskTool = {
       updatedInput: { normalized: true },
     }
   },
-} as any
+}
 
 const sdkGuidanceTool = {
   name: 'SDKGuidanceTool',
@@ -38,7 +39,7 @@ const sdkGuidanceTool = {
       updatedInput: { normalized: true },
     }
   },
-} as any
+}
 
 function toolUseContextForPermissionMode(mode: string) {
   return {
@@ -51,7 +52,35 @@ function toolUseContextForPermissionMode(mode: string) {
           mode === 'bypassPermissions' || mode === 'fullAccess',
       },
     }),
-  } as any
+  }
+}
+
+function mutableToolUseContextForPermissionMode(initialMode: string) {
+  let mode = initialMode
+  return {
+    context: {
+      abortController: new AbortController(),
+      getAppState: () => ({
+        toolPermissionContext: {
+          ...getEmptyToolPermissionContext(),
+          mode,
+          isBypassPermissionsModeAvailable:
+            mode === 'bypassPermissions' || mode === 'fullAccess',
+        },
+      }),
+    },
+    setMode(nextMode: string) {
+      mode = nextMode
+    },
+  }
+}
+
+const sdkConditionalTool = {
+  name: 'SDKConditionalTool',
+  inputSchema: z.object({ operation: z.enum(['read', 'write']) }),
+  isReadOnly(input: { operation: 'read' | 'write' }) {
+    return input.operation === 'read'
+  },
 }
 
 describe('buildPermissionContext', () => {
@@ -202,10 +231,10 @@ describe('createDefaultCanUseTool', () => {
     const canUseTool = createDefaultCanUseTool(ctx)
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       { command: 'rm -rf /' },
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       undefined,
       undefined,
     )
@@ -219,10 +248,10 @@ describe('createDefaultCanUseTool', () => {
 
     const forced = { behavior: 'allow' as const }
     const result = await canUseTool(
-      { name: 'Bash' } as any,
+      ({ name: 'Bash' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       undefined,
       forced,
     )
@@ -236,10 +265,10 @@ describe('createDefaultCanUseTool', () => {
     const forced = { behavior: 'ask' as const, message: 'confirm?' }
 
     const result = await canUseTool(
-      sdkAskTool,
+      (sdkAskTool as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      toolUseContextForPermissionMode('default'),
-      {} as any,
+      (toolUseContextForPermissionMode('default') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'default-force-ask',
       forced,
     )
@@ -262,10 +291,10 @@ describe('createDefaultCanUseTool', () => {
     const canUseTool = createDefaultCanUseTool(ctx, logger)
 
     await canUseTool(
-      { name: 'Bash' } as any,
+      ({ name: 'Bash' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       undefined,
       { behavior: 'allow' as const },
     )
@@ -279,10 +308,10 @@ describe('createDefaultCanUseTool', () => {
     const canUseTool = createDefaultCanUseTool(ctx, logger)
 
     const result = await canUseTool(
-      { name: 'Bash' } as any,
+      ({ name: 'Bash' } as unknown as Parameters<typeof canUseTool>[0]),
       { command: 'git status' },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-default-force-ask',
       {
         behavior: 'ask' as const,
@@ -292,7 +321,7 @@ describe('createDefaultCanUseTool', () => {
     )
 
     expect(result.behavior).toBe('deny')
-    expect(result.message).toContain('no canUseTool or onPermissionRequest callback provided')
+    expect('message' in result ? result.message : undefined).toContain('no canUseTool or onPermissionRequest callback provided')
   })
 
   test('fullAccess remains fail-closed without callbacks', async () => {
@@ -301,26 +330,87 @@ describe('createDefaultCanUseTool', () => {
     const canUseTool = createDefaultCanUseTool(ctx, logger)
 
     const result = await canUseTool(
-      sdkAskTool,
+      (sdkAskTool as unknown as Parameters<typeof canUseTool>[0]),
       { raw: true },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-default-no-force',
       undefined,
     )
 
     expect(result.behavior).toBe('deny')
-    expect(result.message).toContain('no canUseTool or onPermissionRequest callback provided')
+    expect('message' in result ? result.message : undefined).toContain('no canUseTool or onPermissionRequest callback provided')
   })
 })
 
 describe('createExternalCanUseTool synchronous host response', () => {
+  test('user callback cannot rewrite a plan-mode read into a mutation', async () => {
+    const state = mutableToolUseContextForPermissionMode('plan')
+    const canUseTool = createExternalCanUseTool(
+      async () => ({
+        behavior: 'allow' as const,
+        updatedInput: { operation: 'write' },
+      }),
+      async () => ({ behavior: 'deny' as const, message: 'fallback' }),
+      createPermissionTarget(),
+    )
+
+    const result = await canUseTool(
+      (sdkConditionalTool as unknown as Parameters<typeof canUseTool>[0]),
+      { operation: 'read' },
+      (state.context as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
+      'plan-user-callback-rewrite',
+      undefined,
+    )
+
+    expect(result).toMatchObject({
+      behavior: 'deny',
+      decisionReason: { type: 'mode', mode: 'plan' },
+    })
+  })
+
+  test('async host approval is denied when plan mode starts while it is pending', async () => {
+    const permissionTarget = createPermissionTarget()
+    const state = mutableToolUseContextForPermissionMode('default')
+    const canUseTool = createExternalCanUseTool(
+      undefined,
+      async () => ({ behavior: 'deny' as const, message: 'fallback' }),
+      permissionTarget,
+      message => {
+        state.setMode('plan')
+        permissionTarget.pendingPermissionPrompts
+          .get(message.tool_use_id)!
+          .resolve({
+            behavior: 'allow',
+            updatedInput: { operation: 'write' },
+          })
+      },
+      undefined,
+      50,
+    )
+
+    const result = await canUseTool(
+      (sdkConditionalTool as unknown as Parameters<typeof canUseTool>[0]),
+      { operation: 'read' },
+      (state.context as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
+      'pending-plan-host-rewrite',
+      undefined,
+    )
+
+    expect(result).toMatchObject({
+      behavior: 'deny',
+      decisionReason: { type: 'mode', mode: 'plan' },
+    })
+  })
+
   test('synchronous host response from onPermissionRequest is received', async () => {
     // Regression test: onPermissionRequest must fire AFTER registerPendingPermission
     // so a host that responds synchronously finds the entry in the map.
     const permissionTarget = createPermissionTarget()
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       // Simulate a host that resolves synchronously from the callback
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       expect(pending).toBeDefined() // Must be registered before this callback fires
@@ -337,10 +427,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'sync-response-id',
       undefined,
     )
@@ -351,7 +441,7 @@ describe('createExternalCanUseTool synchronous host response', () => {
 
   test('fullAccess still routes forced ask through host permission callbacks', async () => {
     const permissionTarget = createPermissionTarget()
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
     })
@@ -367,10 +457,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       { action: 'run' },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-external-force-ask',
       {
         behavior: 'ask' as const,
@@ -406,10 +496,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      sdkAskTool,
+      (sdkAskTool as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      toolUseContextForPermissionMode('default'),
-      {} as any,
+      (toolUseContextForPermissionMode('default') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'default-external-force-ask',
       forced,
     )
@@ -422,7 +512,7 @@ describe('createExternalCanUseTool synchronous host response', () => {
 
   test('fullAccess preserves forced guidance prompts for SDK callbacks', async () => {
     const permissionTarget = createPermissionTarget()
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({
         behavior: 'allow' as const,
@@ -441,10 +531,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      sdkGuidanceTool,
+      (sdkGuidanceTool as unknown as Parameters<typeof canUseTool>[0]),
       { raw: true },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-forced-guidance',
       {
         behavior: 'ask' as const,
@@ -486,10 +576,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      sdkAskTool,
+      (sdkAskTool as unknown as Parameters<typeof canUseTool>[0]),
       { raw: true },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-external-no-force',
       undefined,
     )
@@ -511,7 +601,7 @@ describe('createExternalCanUseTool synchronous host response', () => {
 
   test('fullAccess preserves SDK callbacks for guidance prompts', async () => {
     const permissionTarget = createPermissionTarget()
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({
         behavior: 'allow' as const,
@@ -530,10 +620,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      sdkGuidanceTool,
+      (sdkGuidanceTool as unknown as Parameters<typeof canUseTool>[0]),
       { raw: true },
-      toolUseContextForPermissionMode('fullAccess'),
-      {} as any,
+      (toolUseContextForPermissionMode('fullAccess') as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'full-access-guidance',
       undefined,
     )
@@ -550,7 +640,7 @@ describe('createExternalCanUseTool synchronous host response', () => {
     // which requires uuid and session_id fields (not optional).
     const permissionTarget = createPermissionTarget()
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       // Verify message shape matches generated schema requirements
       expect(message.type).toBe('permission_request')
       expect(message.request_id).toBeDefined()
@@ -576,10 +666,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'shape-test-id',
       undefined,
     )
@@ -596,7 +686,7 @@ describe('createExternalCanUseTool synchronous host response', () => {
     // to explicitly indicate standalone permission prompt context.
     const permissionTarget = createPermissionTarget()
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       expect(message.session_id).toBe(NO_SESSION_PLACEHOLDER)
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
@@ -614,10 +704,10 @@ describe('createExternalCanUseTool synchronous host response', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'no-session-test-id',
       undefined,
     )
@@ -653,10 +743,10 @@ describe('createExternalCanUseTool race condition', () => {
 
     // Start the canUseTool call
     const resultPromise = canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       toolUseID,
       undefined,
     )
@@ -674,7 +764,7 @@ describe('createExternalCanUseTool race condition', () => {
 
     // Wait for result - should NOT throw "promise already resolved" error
     // Explicitly wrap in try-catch to verify no error is thrown during race condition
-    let result: PermissionResolveDecision
+    let result: Awaited<typeof resultPromise>
     let errorThrown: Error | null = null
     try {
       result = await resultPromise
@@ -710,10 +800,10 @@ describe('createExternalCanUseTool race condition', () => {
 
     // Start the canUseTool call
     const resultPromise = canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       toolUseID,
       undefined,
     )
@@ -751,10 +841,10 @@ describe('createExternalCanUseTool race condition', () => {
 
     // Start the canUseTool call — this registers a pending permission
     const resultPromise = canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       toolUseID,
       undefined,
     )
@@ -790,7 +880,7 @@ describe('createExternalCanUseTool race condition', () => {
 
     // Result stays 'deny' — timeout decision is immutable
     expect(result.behavior).toBe('deny')
-    expect((result as any).updatedInput).toBeUndefined()
+    expect('updatedInput' in result ? result.updatedInput : undefined).toBeUndefined()
   })
 })
 
@@ -882,7 +972,7 @@ describe('createOnceOnlyResolve', () => {
     wrapped({ behavior: 'allow' as const, updatedInput: { injected: true } })
     expect(rawCallCount).toBe(1) // NOT 2 — second call was a no-op
     expect(rawResolvedValue!.behavior).toBe('deny') // Unchanged
-    expect((rawResolvedValue as any).updatedInput).toBeUndefined()
+    expect(rawResolvedValue && 'updatedInput' in rawResolvedValue ? rawResolvedValue.updatedInput : undefined).toBeUndefined()
   })
 })
 
@@ -932,16 +1022,16 @@ describe('createExternalCanUseTool error handling', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'test-id',
       undefined,
     )
 
     expect(result.behavior).toBe('deny')
-    expect(result.message).toContain('Custom error from callback')
+    expect('message' in result ? result.message : undefined).toContain('Custom error from callback')
   })
 
   test('throwing onPermissionRequest cleans up pending resolver and denies', async () => {
@@ -964,17 +1054,17 @@ describe('createExternalCanUseTool error handling', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'throw-id',
       undefined,
     )
 
     // Should deny with error message, NOT throw
     expect(result.behavior).toBe('deny')
-    expect(result.message).toContain('host boom')
+    expect('message' in result ? result.message : undefined).toContain('host boom')
     expect(throwingCallback).toHaveBeenCalledTimes(1)
 
     // Critical: pending resolver must be cleaned up, not leaked
@@ -997,7 +1087,7 @@ describe('createExternalCanUseTool warning suppression', () => {
       permissionTarget,
     )
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     // User callback allowed the tool — default fallback warning should NOT fire
     expect(logger.warn).not.toHaveBeenCalled()
@@ -1009,7 +1099,7 @@ describe('createExternalCanUseTool warning suppression', () => {
     const fallback = createDefaultCanUseTool(ctx, logger)
 
     const permissionTarget = createPermissionTarget()
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
     })
@@ -1023,7 +1113,7 @@ describe('createExternalCanUseTool warning suppression', () => {
       50,
     )
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     // onPermissionRequest resolved — default fallback warning should NOT fire
     expect(logger.warn).not.toHaveBeenCalled()
@@ -1048,17 +1138,19 @@ describe('createExternalCanUseTool timeout scenarios', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'test-id',
       undefined,
     )
 
     expect(result.behavior).toBe('deny')
-    // When timeout occurs, the implementation calls onTimeout and falls through to fallback
-    expect(result.message).toBe('fallback')
+    // A timeout reports itself. Falling through to the fallback would report
+    // "no canUseTool or onPermissionRequest callback provided", which is not
+    // true here -- onPermissionRequest was supplied, it just did not answer.
+    expect('message' in result ? result.message : undefined).toContain('timed out')
     expect(onTimeout).toHaveBeenCalled()
     expect(onTimeout.mock.calls[0][0].type).toBe('permission_timeout')
     expect(onTimeout.mock.calls[0][0].tool_name).toBe('TestTool')
@@ -1076,16 +1168,16 @@ describe('createExternalCanUseTool timeout scenarios', () => {
     )
 
     const result = await canUseTool(
-      { name: 'TestTool' } as any,
+      ({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]),
       {},
-      {} as any,
-      {} as any,
+      ({} as unknown as Parameters<typeof canUseTool>[2]),
+      ({} as unknown as Parameters<typeof canUseTool>[3]),
       'test-id',
       undefined,
     )
 
     expect(result.behavior).toBe('deny')
-    expect(result.message).toBe('fallback denial')
+    expect('message' in result ? result.message : undefined).toBe('fallback denial')
   })
 })
 
@@ -1110,7 +1202,7 @@ describe('permission session_id dynamic resolution', () => {
     const permissionTarget = createPermissionTarget()
     let capturedSessionId: string | undefined
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       capturedSessionId = message.session_id
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
@@ -1126,7 +1218,7 @@ describe('permission session_id dynamic resolution', () => {
       'static-session-123', // Static value
     )
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     expect(capturedSessionId).toBe('static-session-123')
   })
@@ -1136,7 +1228,7 @@ describe('permission session_id dynamic resolution', () => {
     let currentSessionId = 'initial-session'
     let capturedSessionId: string | undefined
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       capturedSessionId = message.session_id
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
@@ -1156,7 +1248,7 @@ describe('permission session_id dynamic resolution', () => {
     // Change sessionId BEFORE the permission request is emitted
     currentSessionId = 'updated-session'
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     // Should use the value at event emission time, not initial value
     expect(capturedSessionId).toBe('updated-session')
@@ -1166,7 +1258,7 @@ describe('permission session_id dynamic resolution', () => {
     const permissionTarget = createPermissionTarget()
     let capturedSessionId: string | undefined
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       capturedSessionId = message.session_id
       const pending = permissionTarget.pendingPermissionPrompts.get(message.tool_use_id)
       pending!.resolve({ behavior: 'allow' as const })
@@ -1182,7 +1274,7 @@ describe('permission session_id dynamic resolution', () => {
       () => undefined, // Getter returns undefined
     )
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     expect(capturedSessionId).toBe(NO_SESSION_PLACEHOLDER)
   })
@@ -1192,11 +1284,11 @@ describe('permission session_id dynamic resolution', () => {
     let currentSessionId = 'timeout-session' // Set before call
     let capturedTimeoutSessionId: string | undefined
 
-    const onPermissionRequest = vi.fn((message: any) => {
+    const onPermissionRequest = vi.fn((message: SDKPermissionRequestMessage) => {
       // Don't resolve - let it timeout
     })
 
-    const onTimeout = vi.fn((message: any) => {
+    const onTimeout = vi.fn((message: SDKPermissionTimeoutMessage) => {
       capturedTimeoutSessionId = message.session_id
     })
 
@@ -1210,9 +1302,100 @@ describe('permission session_id dynamic resolution', () => {
       () => currentSessionId,
     )
 
-    await canUseTool({ name: 'TestTool' } as any, {}, {} as any, {} as any, 'test-id', undefined)
+    await canUseTool(({ name: 'TestTool' } as unknown as Parameters<typeof canUseTool>[0]), {}, ({} as unknown as Parameters<typeof canUseTool>[2]), ({} as unknown as Parameters<typeof canUseTool>[3]), 'test-id', undefined)
 
     // Timeout message should use dynamic sessionId
     expect(capturedTimeoutSessionId).toBe('timeout-session')
+  })
+})
+
+describe('permission timeout does not masquerade as a missing callback', () => {
+  // The timeout branch used to resolve its deny into a promise the race had
+  // already abandoned and then fall through to the fallback, whose contract is
+  // "no permission callback was provided at all". A host that wired up
+  // onPermissionRequest and merely answered slowly was told it had supplied no
+  // callback, so the reason for the denial never reached the model or the
+  // host developer.
+  test('the no-callback fallback is not consulted on timeout', async () => {
+    const fallback = vi.fn(async () => ({
+      behavior: 'deny' as const,
+      message:
+        'SDK: Tool "TestTool" denied — no canUseTool or onPermissionRequest callback provided. Pass canUseTool in options to control tool permissions.',
+    }))
+    const onTimeout = vi.fn()
+
+    const canUseTool = createExternalCanUseTool(
+      undefined,
+      fallback as never,
+      createPermissionTarget(),
+      // Provided, but never answers.
+      () => {},
+      onTimeout,
+      10,
+    )
+
+    // Drive the timeout off a mocked clock rather than a real 10ms wait, so the
+    // deny is the timer firing deterministically and not a scheduling race.
+    vi.useFakeTimers()
+    try {
+      const pending = canUseTool(
+        { name: 'TestTool' } as never,
+        {},
+        {} as never,
+        {} as never,
+        'test-id',
+        undefined,
+      )
+      vi.advanceTimersByTime(10)
+      const result = await pending
+
+      expect(result.behavior).toBe('deny')
+      expect(result.behavior === 'deny' && result.message).toContain(
+        'timed out',
+      )
+      // The misleading advice must not be what the model is told.
+      expect(result.behavior === 'deny' && result.message).not.toContain(
+        'no canUseTool or onPermissionRequest callback provided',
+      )
+      // Running the fallback would also burn its one-shot warning latch, so a
+      // genuinely misconfigured later query in the process is never warned.
+      expect(fallback).not.toHaveBeenCalled()
+      expect(onTimeout).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('a host answering before the timeout is unaffected', async () => {
+    const fallback = vi.fn(async () => ({
+      behavior: 'deny' as const,
+      message: 'fallback',
+    }))
+    const onTimeout = vi.fn()
+    const permissionTarget = createPermissionTarget()
+
+    const canUseTool = createExternalCanUseTool(
+      undefined,
+      fallback as never,
+      permissionTarget,
+      message => {
+        permissionTarget.denyPendingPermission(message.tool_use_id, 'no')
+      },
+      onTimeout,
+      5_000,
+    )
+
+    const result = await canUseTool(
+      { name: 'TestTool' } as never,
+      {},
+      {} as never,
+      {} as never,
+      'test-id',
+      undefined,
+    )
+
+    expect(result.behavior === 'deny' && result.message).toBe('no')
+    expect(onTimeout).not.toHaveBeenCalled()
+    expect(fallback).not.toHaveBeenCalled()
   })
 })

@@ -5,6 +5,20 @@ import {
 } from '../../test/sharedMutationLock.js'
 import type { Tip } from './types.js'
 
+const nonce = `${Date.now()}-${Math.random()}`
+const actualAnalytics = {
+  ...await import(`../analytics/index.js?real=${nonce}`),
+}
+const actualConfig = {
+  ...await import(`../../utils/config.js?real=${nonce}`),
+}
+const actualTipRegistry = {
+  ...await import(`./tipRegistry.js?real=${nonce}`),
+}
+const actualSettings = {
+  ...await import(`../../utils/settings/settings.js?real=${nonce}`),
+}
+
 const settingsRef: {
   value: {
     sponsoredTipsEnabled?: boolean
@@ -39,6 +53,7 @@ mock.module('../../utils/config.js', () => ({
 }))
 
 mock.module('./tipRegistry.js', () => ({
+  ...actualTipRegistry,
   getRelevantTips: async () => relevantTipsRef.value,
 }))
 
@@ -49,6 +64,10 @@ mock.module('../analytics/index.js', () => ({
 afterAll(() => {
   try {
     mock.restore()
+    mock.module('../../utils/settings/settings.js', () => actualSettings)
+    mock.module('../../utils/config.js', () => actualConfig)
+    mock.module('./tipRegistry.js', () => actualTipRegistry)
+    mock.module('../analytics/index.js', () => actualAnalytics)
   } finally {
     releaseSharedMutationLock()
   }
@@ -160,7 +179,7 @@ describe('getTipToShowOnSpinner — sponsored partitioning', () => {
 })
 
 describe('getTipToShowOnSpinner — earning branch', () => {
-  test('returns the Gitlawb earning tip when earning is enabled', async () => {
+  test('returns the Twigpine earning tip when earning is enabled', async () => {
     setState({
       numStartups: 100,
       lastSponsored: 80, // would otherwise be an eligible sponsored slot

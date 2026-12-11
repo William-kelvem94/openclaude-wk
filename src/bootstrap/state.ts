@@ -279,7 +279,7 @@ function getInitialState(): State {
     totalLinesRemoved: 0,
     hasUnknownModelCost: false,
     cwd: resolvedCwd,
-    modelUsage: {},
+    modelUsage: emptyModelUsage(),
     mainLoopModelOverride: undefined,
     initialMainLoopModel: null,
     modelStrings: null,
@@ -407,14 +407,16 @@ const STATE: State = getInitialState()
  *
  * **Runtime Requirement:** Uses Node.js `async_hooks.AsyncLocalStorage`.
  * Not available in browsers or non-Node JavaScript environments.
- * SDK consumers must run in OpenClaude's supported Node.js runtime (>=22.0.0).
+ * SDK consumers must run in OpenClaude's supported Node.js runtime (>=24.22.1).
  */
 type SdkContext = {
   sessionId: SessionId
   sessionProjectDir: string | null
   cwd: string
   originalCwd: string
+  projectRoot?: string
   parentSessionId?: SessionId
+  registeredHooks?: Partial<Record<HookEvent, RegisteredHookMatcher[]>>
 }
 
 import { AsyncLocalStorage } from 'async_hooks'
@@ -434,7 +436,50 @@ export function runWithSdkContext<T>(context: SdkContext, fn: () => T): T {
   return sdkContextStorage.run(context, fn)
 }
 
-function getSdkContext(): SdkContext | undefined {
+/** Run process-global setup without inheriting the active SDK session. */
+export function runOutsideSdkContext<T>(fn: () => T): T {
+  return sdkContextStorage.exit(fn)
+}
+
+/**
+ * Bind every continuation of a lazy async generator to one SDK context.
+ * Creating a generator inside `AsyncLocalStorage.run()` is insufficient:
+ * its body executes later, when `next()`, `return()`, or `throw()` is called.
+ */
+export function bindSdkContextToAsyncGenerator<
+  TYield,
+  TReturn = void,
+  TNext = unknown,
+>(
+  context: SdkContext,
+  generator: AsyncGenerator<TYield, TReturn, TNext>,
+): AsyncGenerator<TYield, TReturn, TNext> {
+  const bound = {
+    next: (value?: TNext) =>
+      runWithSdkContext(context, () => generator.next(value as TNext)),
+    return: (value: TReturn | PromiseLike<TReturn>) =>
+      runWithSdkContext(context, () => generator.return(value)),
+    throw: (error?: unknown) =>
+      runWithSdkContext(context, () => generator.throw(error)),
+    [Symbol.asyncDispose]: () =>
+      runWithSdkContext(context, async () => {
+        const dispose = generator[Symbol.asyncDispose]
+        if (typeof dispose === 'function') {
+          await dispose.call(generator)
+          return
+        }
+        await generator.return(undefined as TReturn)
+      }),
+    [Symbol.asyncIterator]() {
+      return this
+    },
+  }
+
+  return bound as AsyncGenerator<TYield, TReturn, TNext>
+}
+
+/** The SDK context the current code runs in, if any — undefined for the CLI's global context. */
+export function getSdkContext(): SdkContext | undefined {
   return sdkContextStorage.getStore()
 }
 
@@ -498,6 +543,16 @@ export function switchSession(
 ): void {
   const ctx = getSdkContext()
   const currentSessionId = ctx?.sessionId ?? STATE.sessionId
+  // Capture the outgoing identity before mutating: listeners carry state
+  // across the switch from this key (see PreviousSessionIdentity).
+  // A null project directory is meaningful (the session lives in the
+  // current project) and must not fall back to the global directory: an
+  // SDK context with sessionProjectDir: null is not the global session.
+  // Same rule as getSessionProjectDir().
+  const previousSession: PreviousSessionIdentity = {
+    sessionId: currentSessionId,
+    sessionProjectDir: ctx ? ctx.sessionProjectDir : STATE.sessionProjectDir,
+  }
   // Drop the outgoing session's plan-slug entry so the Map stays bounded
   // across repeated /resume. Only the current session's slug is ever read
   // (plans.ts getPlanSlug defaults to getSessionId()).
@@ -509,16 +564,32 @@ export function switchSession(
     STATE.sessionId = sessionId
     STATE.sessionProjectDir = projectDir
   }
-  sessionSwitched.emit(sessionId)
+  sessionSwitched.emit(sessionId, previousSession)
 }
 
-const sessionSwitched = createSignal<[id: SessionId]>()
+/**
+ * The session switchSession is switching away from: the id and project
+ * directory in force before the switch. Listeners that carry state
+ * across the switch need the outgoing identity, not just the incoming
+ * one — under overlapping SDK sessions the outgoing key is the only
+ * correct migration source; a global "last switched" identity would
+ * point at whichever session switched last.
+ */
+export type PreviousSessionIdentity = {
+  sessionId: SessionId
+  sessionProjectDir: string | null
+}
+
+const sessionSwitched = createSignal<
+  [id: SessionId, previous: PreviousSessionIdentity]
+>()
 
 /**
  * Register a callback that fires when switchSession changes the active
- * sessionId. bootstrap can't import listeners directly (DAG leaf), so
- * callers register themselves. concurrentSessions.ts uses this to keep the
- * PID file's sessionId in sync with --resume.
+ * sessionId. The second argument is the outgoing session identity (see
+ * PreviousSessionIdentity). bootstrap can't import listeners directly
+ * (DAG leaf), so callers register themselves. concurrentSessions.ts uses
+ * this to keep the PID file's sessionId in sync with --resume.
  */
 export const onSessionSwitch = sessionSwitched.subscribe
 
@@ -545,7 +616,8 @@ export function getOriginalCwd(): string {
  * Use for project identity (history, skills, sessions) not file operations.
  */
 export function getProjectRoot(): string {
-  return STATE.projectRoot
+  const ctx = getSdkContext()
+  return ctx?.projectRoot ?? STATE.projectRoot
 }
 
 export function setOriginalCwd(cwd: string): void {
@@ -562,6 +634,11 @@ export function setOriginalCwd(cwd: string): void {
  * call this — skills/history should stay anchored to where the session started.
  */
 export function setProjectRoot(cwd: string): void {
+  const ctx = getSdkContext()
+  if (ctx) {
+    ctx.projectRoot = cwd.normalize('NFC')
+    return
+  }
   STATE.projectRoot = cwd.normalize('NFC')
 }
 
@@ -870,12 +947,31 @@ export async function waitForScrollIdle(): Promise<void> {
   }
 }
 
+/**
+ * A null-prototype map for per-model usage. Model ids are arbitrary strings for
+ * custom/OpenAI-compatible providers, so `__proto__` and `constructor` can reach
+ * `STATE.modelUsage[model] = ...`. On a normal object `map['__proto__'] = obj`
+ * invokes the prototype setter (corrupting the map's chain) and a later read of
+ * an absent key returns an inherited member; with a null prototype both become
+ * ordinary own-key operations, so cost accounting stays correct and, critically,
+ * Object.prototype is never polluted.
+ */
+function emptyModelUsage(): { [modelName: string]: ModelUsage } {
+  return Object.create(null) as { [modelName: string]: ModelUsage }
+}
+
 export function getModelUsage(): { [modelName: string]: ModelUsage } {
   return STATE.modelUsage
 }
 
 export function getUsageForModel(model: string): ModelUsage | undefined {
-  return STATE.modelUsage[model]
+  // Own-property lookup: a model id of `constructor` / `__proto__` (arbitrary
+  // for custom/OpenAI-compatible providers) must not resolve to an inherited
+  // Object.prototype member, which callers would then mutate -- for `__proto__`
+  // that mutation lands on Object.prototype itself. See emptyModelUsage.
+  return Object.hasOwn(STATE.modelUsage, model)
+    ? STATE.modelUsage[model]
+    : undefined
 }
 
 /**
@@ -917,7 +1013,7 @@ export function resetCostState(): void {
   STATE.totalLinesAdded = 0
   STATE.totalLinesRemoved = 0
   STATE.hasUnknownModelCost = false
-  STATE.modelUsage = {}
+  STATE.modelUsage = emptyModelUsage()
   STATE.promptId = null
 }
 
@@ -951,9 +1047,16 @@ export function setCostStateForRestore({
   STATE.totalLinesAdded = totalLinesAdded
   STATE.totalLinesRemoved = totalLinesRemoved
 
-  // Restore per-model usage breakdown
+  // Restore per-model usage breakdown. Re-key into a null-prototype map: a
+  // persisted breakdown deserialized from JSON can carry an own `__proto__`
+  // key, and assigning that object wholesale would reintroduce the prototype
+  // hazard emptyModelUsage exists to avoid.
   if (modelUsage) {
-    STATE.modelUsage = modelUsage
+    const restored = emptyModelUsage()
+    for (const [name, usage] of Object.entries(modelUsage)) {
+      restored[name] = usage
+    }
+    STATE.modelUsage = restored
   }
 
   // Adjust startTime to make wall duration accumulate
@@ -1387,7 +1490,14 @@ export function registerHookCallbacks(
 export function getRegisteredHooks(): Partial<
   Record<HookEvent, RegisteredHookMatcher[]>
 > | null {
-  return STATE.registeredHooks
+  const queryHooks = getSdkContext()?.registeredHooks
+  if (!queryHooks || Object.keys(queryHooks).length === 0) return STATE.registeredHooks
+  const hooks = { ...STATE.registeredHooks }
+  for (const [event, matchers] of Object.entries(queryHooks)) {
+    const key = event as HookEvent
+    hooks[key] = [...(hooks[key] ?? []), ...matchers]
+  }
+  return hooks
 }
 
 export function clearRegisteredHooks(): void {

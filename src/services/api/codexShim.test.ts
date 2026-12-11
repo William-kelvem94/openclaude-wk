@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -11,12 +11,14 @@ import {
   convertToolsToResponsesTools,
 } from './codexShim.js'
 import { __test as webSearchToolTest } from '../../tools/WebSearchTool/WebSearchTool.js'
+import { setToolHistoryCompressionEnabledOverrideForTest } from './compressToolHistory.js'
 
 const tempDirs: string[] = []
+const originalFetch = globalThis.fetch
 const originalEnv = {
   OPENAI_BASE_URL: process.env.OPENAI_BASE_URL,
   OPENAI_API_BASE: process.env.OPENAI_API_BASE,
-  CLAUDE_CODE_USE_GITHUB: process.env.CLAUDE_CODE_USE_GITHUB,
+  OPENCLAUDE_USE_GITHUB: process.env.OPENCLAUDE_USE_GITHUB,
   OPENAI_MODEL: process.env.OPENAI_MODEL,
 }
 
@@ -26,14 +28,15 @@ beforeEach(async () => {
 
 afterEach(() => {
   try {
+    globalThis.fetch = originalFetch
     if (originalEnv.OPENAI_BASE_URL === undefined) delete process.env.OPENAI_BASE_URL
     else process.env.OPENAI_BASE_URL = originalEnv.OPENAI_BASE_URL
 
     if (originalEnv.OPENAI_API_BASE === undefined) delete process.env.OPENAI_API_BASE
     else process.env.OPENAI_API_BASE = originalEnv.OPENAI_API_BASE
 
-    if (originalEnv.CLAUDE_CODE_USE_GITHUB === undefined) delete process.env.CLAUDE_CODE_USE_GITHUB
-    else process.env.CLAUDE_CODE_USE_GITHUB = originalEnv.CLAUDE_CODE_USE_GITHUB
+    if (originalEnv.OPENCLAUDE_USE_GITHUB === undefined) delete process.env.OPENCLAUDE_USE_GITHUB
+    else process.env.OPENCLAUDE_USE_GITHUB = originalEnv.OPENCLAUDE_USE_GITHUB
 
     if (originalEnv.OPENAI_MODEL === undefined) delete process.env.OPENAI_MODEL
     else process.env.OPENAI_MODEL = originalEnv.OPENAI_MODEL
@@ -132,6 +135,109 @@ async function importFreshProviderConfigModule() {
   return import(`./providerConfig.js?ts=${Date.now()}-${Math.random()}`)
 }
 
+async function collectStreamResult(responseText: string) {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(responseText))
+      controller.close()
+    },
+  })
+
+  let text = ''
+  let outputTokens: number | undefined
+  for await (const event of codexStreamToAnthropic(new Response(stream), 'gpt-5.4')) {
+    const { delta, usage } = event as {
+      delta?: { text?: string }
+      usage?: { output_tokens?: number }
+    }
+    if (event.type === 'content_block_delta') text += delta?.text ?? ''
+    if (event.type === 'message_delta') outputTokens = usage?.output_tokens
+  }
+  return { text, outputTokens }
+}
+
+const completedData =
+  '{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":7}}}'
+
+test('reads Codex SSE fields that omit the space after the colon', async () => {
+  const result = await collectStreamResult(
+    [
+      'event:response.output_text.delta',
+      'data:{"delta":"hi"}',
+      '',
+      'event:response.completed',
+      `data:${completedData}`,
+      '',
+      '',
+    ].join('\n'),
+  )
+
+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })
+})
+
+test('falls back to data.type when a Codex SSE event: line is empty', async () => {
+  const result = await collectStreamResult(
+    [
+      'event:',
+      'data:{"type":"response.output_text.delta","delta":"hi"}',
+      '',
+      'event:',
+      `data:${completedData}`,
+      '',
+      '',
+    ].join('\n'),
+  )
+
+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })
+})
+
+test('uses the last event: field of a Codex SSE frame', async () => {
+  const result = await collectStreamResult(
+    [
+      'event:',
+      'event: response.output_text.delta',
+      'data: {"delta":"hi"}',
+      '',
+      'event: response.completed',
+      `data: ${completedData}`,
+      '',
+      '',
+    ].join('\n'),
+  )
+
+  expect(result).toEqual({ text: 'hi', outputTokens: 7 })
+})
+
+test('completes on a Codex [DONE] frame that starts with an empty data: line', async () => {
+  const { response, close } = makeStallingCodexResponse(
+    [
+      'event: response.output_text.delta',
+      'data: {"delta":"hi"}',
+      '',
+      'data:',
+      'data: [DONE]',
+      '',
+      '',
+    ].join('\n'),
+  )
+
+  let text = ''
+  const drain = async () => {
+    for await (const event of codexStreamToAnthropic(response, 'gpt-5.4')) {
+      const { delta } = event as { delta?: { text?: string } }
+      if (event.type === 'content_block_delta') text += delta?.text ?? ''
+    }
+  }
+
+  try {
+    await waitForPromise(drain(), 1000, 'stream did not complete on [DONE]')
+  } finally {
+    close()
+  }
+
+  expect(text).toBe('hi')
+})
+
 describe('Codex provider config', () => {
   const originalOpenaiBaseUrl = process.env.OPENAI_BASE_URL
   const originalOpenaiApiBase = process.env.OPENAI_API_BASE
@@ -152,11 +258,11 @@ describe('Codex provider config', () => {
     const { resolveProviderRequest } = await importFreshProviderConfigModule()
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_BASE
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
 
     const resolved = resolveProviderRequest({ model: 'codexplan' })
     expect(resolved.transport).toBe('codex_responses')
-    expect(resolved.resolvedModel).toBe('gpt-5.5')
+    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
     expect(resolved.reasoning).toEqual({ effort: 'high' })
     expect(resolved.baseUrl).toBe('https://chatgpt.com/backend-api/codex')
   })
@@ -165,7 +271,7 @@ describe('Codex provider config', () => {
     const { resolveProviderRequest } = await importFreshProviderConfigModule()
     delete process.env.OPENAI_BASE_URL
     delete process.env.OPENAI_API_BASE
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
 
     const resolved = resolveProviderRequest({ model: 'codexspark' })
     expect(resolved.transport).toBe('codex_responses')
@@ -182,7 +288,8 @@ describe('Codex provider config', () => {
 
     expect(resolved.transport).toBe('chat_completions')
     expect(resolved.baseUrl).toBe('http://127.0.0.1:8080/v1')
-    expect(resolved.resolvedModel).toBe('gpt-5.5')
+    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
+    expect(resolved.reasoning).toEqual({ effort: 'high' })
   })
 
   test('resolves codexplan to Codex transport even when OPENAI_BASE_URL is the string "undefined"', async () => {
@@ -212,7 +319,7 @@ describe('Codex provider config', () => {
   test('default gpt-4o uses OpenAI base URL (no regression)', async () => {
     const { resolveProviderRequest } = await importFreshProviderConfigModule()
     delete process.env.OPENAI_BASE_URL
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
 
     const resolved = resolveProviderRequest({ model: 'gpt-4o' })
     expect(resolved.transport).toBe('chat_completions')
@@ -224,19 +331,19 @@ describe('Codex provider config', () => {
     const { resolveProviderRequest } = await importFreshProviderConfigModule()
     process.env.OPENAI_MODEL = 'codexplan'
     delete process.env.OPENAI_BASE_URL
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
 
     const resolved = resolveProviderRequest()
     expect(resolved.transport).toBe('codex_responses')
     expect(resolved.baseUrl).toBe('https://chatgpt.com/backend-api/codex')
-    expect(resolved.resolvedModel).toBe('gpt-5.5')
+    expect(resolved.resolvedModel).toBe('gpt-5.6-sol')
   })
 
   test('does not override custom base URL for codexplan (e.g., local provider)', async () => {
     const { resolveProviderRequest } = await importFreshProviderConfigModule()
     process.env.OPENAI_MODEL = 'codexplan'
     process.env.OPENAI_BASE_URL = 'http://localhost:11434/v1'
-    delete process.env.CLAUDE_CODE_USE_GITHUB
+    delete process.env.OPENCLAUDE_USE_GITHUB
 
     const resolved = resolveProviderRequest()
     expect(resolved.transport).toBe('chat_completions')
@@ -753,6 +860,92 @@ describe('Codex request translation', () => {
     ])
   })
 
+  test('joins structured tool-result text with the Responses separator', () => {
+    const items = convertAnthropicMessagesToResponsesInput([
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'call_123', name: 'search', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'call_123',
+          content: [
+            { type: 'text', text: 'first block' },
+            { type: 'text', text: 'second block' },
+          ],
+        }],
+      },
+    ])
+
+    const output = items.find(item => item.type === 'function_call_output') as
+      | { type: 'function_call_output'; output: string }
+      | undefined
+    expect(output?.output).toBe('first block\nsecond block')
+  })
+
+  test('keeps tool history uncompressed on the Codex transport (implicit prefix caching)', async () => {
+    // Codex talks to OpenAI Responses backends, which do implicit prefix
+    // caching: compressToolHistory's end-relative window would rewrite
+    // already-sent tool results each turn and bust the cache, so the Codex
+    // path must send history verbatim even with compression enabled.
+    setToolHistoryCompressionEnabledOverrideForTest(true)
+    try {
+      mock.restore()
+      const isolatedModulePath = './codexShim.ts?compression-test'
+      const { performCodexRequest } = await import(isolatedModulePath)
+      const messages = Array.from({ length: 30 }, (_, index) => [
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: `call_${index}`, name: 'Read', input: {} }],
+        },
+        {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: `call_${index}`,
+            content: index === 16
+              ? [
+                { type: 'text', text: 'a'.repeat(1_000) },
+                { type: 'text', text: 'b'.repeat(1_500) },
+              ]
+              : 'recent',
+          }],
+        },
+      ]).flat()
+      let body: Record<string, unknown> | undefined
+      globalThis.fetch = (async (_url, init) => {
+        body = JSON.parse(String(init?.body))
+        return new Response('', { status: 200 })
+      }) as typeof globalThis.fetch
+
+      await performCodexRequest({
+        request: {
+          transport: 'codex_responses',
+          requestedModel: 'gpt-4o',
+          resolvedModel: 'gpt-4o',
+          baseUrl: 'https://api.openai.test/v1',
+        },
+        credentials: { apiKey: 'test-key', source: 'env' },
+        params: { model: 'gpt-4o', messages, max_tokens: 100 },
+        defaultHeaders: {},
+      })
+
+      const outputs = (body?.input as Array<{ type?: string; output?: string }>)
+        .filter(item => item.type === 'function_call_output')
+      expect(outputs[16]?.output).toBe(
+        `${'a'.repeat(1_000)}\n${'b'.repeat(1_500)}`,
+      )
+      for (const item of outputs) {
+        expect(item.output).not.toContain('truncated')
+        expect(item.output).not.toContain('chars omitted')
+      }
+    } finally {
+      setToolHistoryCompressionEnabledOverrideForTest(undefined)
+    }
+  })
+
   test('renders tool_reference blocks from ToolSearch results as readable text', () => {
     const items = convertAnthropicMessagesToResponsesInput([
       {
@@ -791,6 +984,74 @@ describe('Codex request translation', () => {
     ])
 
     expect(tools.map(t => t.name)).toEqual(['ToolSearch', 'Read'])
+  })
+
+  test('sanitizes Gemini Vertex signed tool_use ids for the Codex wire', () => {
+    // The Gemini Vertex client smuggles thought signatures into tool_use ids
+    // (`toolu_vertex_x~~sig~~<base64>`, up to ~1.8k chars). The Responses API
+    // rejects ids longer than 64 chars - the signature must never reach the
+    // Codex wire, and call/output pairing must survive the sanitization.
+    const signedId = `toolu_vertex_abc12_7~~sig~~${'U'.repeat(1700)}`
+    const items = convertAnthropicMessagesToResponsesInput([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: signedId, name: 'Read', input: { file_path: '/tmp/x' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: signedId, content: 'done' },
+        ],
+      },
+    ])
+
+    const call = items.find(i => i.type === 'function_call') as
+      | { id: string; call_id: string }
+      | undefined
+    const output = items.find(i => i.type === 'function_call_output') as
+      | { call_id: string }
+      | undefined
+
+    expect(call).toBeDefined()
+    expect(output).toBeDefined()
+    expect(call!.id.length).toBeLessThanOrEqual(64)
+    expect(call!.call_id.length).toBeLessThanOrEqual(64)
+    expect(call!.id).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(call!.call_id).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(output!.call_id).toBe(call!.call_id)
+  })
+
+  test.each([
+    [`toolu_${'a'.repeat(90)}1`, `toolu_${'a'.repeat(90)}2`],
+    ['call.one', 'call.two'],
+  ])('keeps distinct IDs paired after sanitation: %s / %s', (a, b) => {
+    const items = convertAnthropicMessagesToResponsesInput([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: a, name: 'Read', input: {} },
+          { type: 'tool_use', id: b, name: 'Grep', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [a, b].map(id => ({ type: 'tool_result', tool_use_id: id, content: 'done' })),
+      },
+    ])
+
+    const calls = items.filter(i => i.type === 'function_call') as Array<{
+      call_id: string
+    }>
+    expect(calls).toHaveLength(2)
+    for (const c of calls) {
+      expect(c.call_id.length).toBeLessThanOrEqual(64)
+      expect(c.call_id).toMatch(/^[A-Za-z0-9_-]+$/)
+    }
+    expect(calls[0]!.call_id).not.toBe(calls[1]!.call_id)
+    const outputs = items.filter(i => i.type === 'function_call_output') as Array<{ call_id: string }>
+    expect(outputs.map(output => output.call_id)).toEqual(calls.map(call => call.call_id))
   })
 
   test('converts completed Codex tool response into Anthropic message', () => {
@@ -1353,6 +1614,41 @@ describe('Codex request translation', () => {
 
     // Delta wins; done branches must NOT re-emit and double the JSON.
     expect(await collectToolArgs(responseText)).toBe(args)
+  })
+})
+
+describe('Codex stream error events', () => {
+  test('throws on a bare SSE error event instead of ending the stream silently', async () => {
+    const text = [
+      'event: error',
+      'data: {"type":"error","code":"server_error","message":"upstream exploded"}',
+      '',
+      '',
+    ].join('\n')
+    await expect(collectStreamEventTypes(text)).rejects.toThrow(
+      'upstream exploded',
+    )
+  })
+
+  test('throws on a data-only error frame with a nested error object', async () => {
+    const text = [
+      'data: {"type":"error","error":{"message":"rate limited"}}',
+      '',
+      '',
+    ].join('\n')
+    await expect(collectStreamEventTypes(text)).rejects.toThrow('rate limited')
+  })
+
+  test('skips an empty top-level message in a named error event', async () => {
+    const text = [
+      'event: error',
+      'data: {"message":"","response":{"error":{"message":"nested provider diagnostic"}}}',
+      '',
+      '',
+    ].join('\n')
+    await expect(collectStreamEventTypes(text)).rejects.toThrow(
+      'nested provider diagnostic',
+    )
   })
 })
 

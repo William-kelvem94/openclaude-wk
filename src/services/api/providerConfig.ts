@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHmac } from 'node:crypto'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +11,7 @@ import {
 } from '../../utils/codexCredentials.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
+import { PROVIDER_SELECTION_FLAGS } from '../../utils/providerSelectionFlags.js'
 import {
   asTrimmedString,
   parseChatgptAccountId,
@@ -24,13 +25,23 @@ import {
 } from './clinepassUsage/types.js'
 import { getCatalogEntriesForRoute } from '../../integrations/registry.js'
 import {
+  getRouteDefaultBaseUrl,
   getRouteDefaultModel,
+  isApismartBaseUrl,
   isClinePassBaseUrl,
 } from '../../integrations/routeMetadata.js'
+import { hasUsableOpenAICredential } from './credentialPool.js'
+import {
+  getGeminiVertexLocation,
+  getGeminiVertexModel,
+  getGeminiVertexProjectId,
+  DEFAULT_GEMINI_VERTEX_MODEL,
+} from '../../utils/geminiAuth.js'
 import {
   openAIShimSupportsApiFormatForModel,
   resolveOpenAIShimRuntimeContext,
 } from '../../integrations/runtimeMetadata.js'
+import { isClaude5ModelId } from '../../utils/model/modelIdMatch.js'
 
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
 export const DEFAULT_CODEX_BASE_URL = 'https://chatgpt.com/backend-api/codex'
@@ -50,12 +61,22 @@ function asGithubEnterpriseEnvUrl(value: string | undefined): string | undefined
   return trimmed
 }
 
+/**
+ * Collapse a legacy per-vendor OpenGateway path (`/v1/xiaomi-mimo`,
+ * `/v1/gmi-cloud`) to the shared `/v1` base on any gateway host (the public
+ * api.twigpine.com address and the legacy opengateway.gitlawb.com /
+ * opengateway.fly.dev hosts). Other hosts and paths are returned unchanged.
+ */
 function normalizeGitlawbOpengatewayBaseUrl(baseUrl: string | undefined): string | undefined {
   if (!baseUrl) return undefined
   try {
     const parsed = new URL(baseUrl)
     const hostname = parsed.hostname.toLowerCase()
-    if (hostname !== 'opengateway.gitlawb.com' && hostname !== 'opengateway.fly.dev') {
+    if (
+      hostname !== 'api.twigpine.com' &&
+      hostname !== 'opengateway.gitlawb.com' &&
+      hostname !== 'opengateway.fly.dev'
+    ) {
       return baseUrl
     }
     const path = parsed.pathname.replace(/\/+$/, '').toLowerCase()
@@ -79,8 +100,26 @@ const CODEX_ALIAS_MODELS: Record<
   }
 > = {
   codexplan: {
-    model: 'gpt-5.5',
+    model: 'gpt-5.6-sol',
     reasoningEffort: 'high',
+  },
+  // GPT-5.6 family (July 2026). `gpt-5.6` follows the Codex CLI convention of
+  // resolving the bare version to the flagship tier (Sol).
+  'gpt-5.6': {
+    model: 'gpt-5.6-sol',
+    reasoningEffort: 'high',
+  },
+  'gpt-5.6-sol': {
+    model: 'gpt-5.6-sol',
+    reasoningEffort: 'high',
+  },
+  'gpt-5.6-terra': {
+    model: 'gpt-5.6-terra',
+    reasoningEffort: 'medium',
+  },
+  'gpt-5.6-luna': {
+    model: 'gpt-5.6-luna',
+    reasoningEffort: 'medium',
   },
   'gpt-5.5': {
     model: 'gpt-5.5',
@@ -126,10 +165,17 @@ const CODEX_ALIAS_MODELS: Record<
 } as const
 
 type CodexAlias = keyof typeof CODEX_ALIAS_MODELS
-type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh'
+type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 type ThinkingType = 'enabled' | 'disabled'
 
 const OPENAI_CODEX_SHORTCUT_ALIASES = new Set(['codexplan', 'codexspark'])
+const KIMI_K3_REASONING_ALIASES: Record<ReasoningEffort, ReasoningEffort> = {
+  low: 'low',
+  medium: 'high',
+  high: 'high',
+  xhigh: 'max',
+  max: 'max',
+}
 
 export type ProviderTransport = 'chat_completions' | 'responses' | 'responses_compat' | 'codex_responses'
 export type OpenAICompatibleApiFormat = 'chat_completions' | 'responses' | 'responses_compat'
@@ -139,6 +185,8 @@ export type ResolvedProviderRequest = {
   requestedModel: string
   resolvedModel: string
   baseUrl: string
+  vertexProject?: string
+  vertexLocation?: string
   reasoning?: {
     effort: ReasoningEffort
   }
@@ -160,6 +208,11 @@ type ModelDescriptor = {
   reasoning?: {
     effort: ReasoningEffort
   }
+  // True when `reasoning` is the CODEX_ALIAS_MODELS default rather than an
+  // explicit ?reasoning= query pick. Alias defaults are a Codex convention:
+  // they must not leak onto non-Codex transports (an OPENAI_API_BASE gateway
+  // serving gpt-5.6 must not inherit first-party effort metadata).
+  reasoningFromAlias?: boolean
   thinking?: {
     type: ThinkingType
   }
@@ -168,8 +221,10 @@ type ModelDescriptor = {
 const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1'])
 
 function hashCacheScopePartition(value: unknown): string {
-  return createHash('sha256')
-    .update(JSON.stringify(value))
+  // Credential-keyed fingerprint, not a password hash. Keep it deterministic
+  // because model discovery scopes are persisted across CLI runs.
+  return createHmac('sha256', JSON.stringify(value))
+    .update('openclaude:additional-model-options:v1')
     .digest('hex')
     .slice(0, 16)
 }
@@ -208,7 +263,10 @@ function asEnvUrl(value: string | undefined): string | undefined {
   if (!value) return undefined
   const trimmed = value.trim()
   if (!trimmed) return undefined
-  if (trimmed === 'undefined') {
+  const normalized = trimmed.toLowerCase()
+  // Windows/dotenv templates often materialize unset vars as the literal
+  // strings "undefined" or "null". Neither is a usable endpoint.
+  if (normalized === 'undefined' || normalized === 'null') {
     return undefined
   }
   return trimmed
@@ -223,11 +281,12 @@ function asNamedEnvUrl(
   const trimmed = value.trim()
   if (!trimmed) return undefined
 
-  if (trimmed === 'undefined') {
+  const normalized = trimmed.toLowerCase()
+  if (normalized === 'undefined' || normalized === 'null') {
     if (!warnedUndefinedEnvNames.has(envName)) {
       warnedUndefinedEnvNames.add(envName)
       logForDebugging(
-        `[provider-config] Environment variable ${envName} is the literal string "undefined"; ignoring it.`,
+        `[provider-config] Environment variable ${envName} is the literal string "${trimmed}"; ignoring it.`,
         { level: 'warn' },
       )
     }
@@ -235,6 +294,15 @@ function asNamedEnvUrl(
   }
 
   return trimmed
+}
+
+function asUsableModelEnvValue(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  if (!trimmed) return undefined
+  const normalized = trimmed.toLowerCase()
+  return normalized === 'undefined' || normalized === 'null'
+    ? undefined
+    : trimmed
 }
 
 function readNestedString(
@@ -275,6 +343,7 @@ function resolveRouteCatalogAliasApiName(options: {
     baseUrl: options.baseUrl,
     model: options.model,
     treatAsLocal: options.baseUrl ? isLocalProviderUrl(options.baseUrl) : false,
+    preferBaseUrlRoute: options.baseUrl !== undefined,
   })
   const routeId = runtimeShimContext.routeId
   if (!routeId || routeId === 'anthropic' || routeId === 'openai') {
@@ -294,7 +363,7 @@ function resolveRouteCatalogAliasApiName(options: {
 function parseReasoningEffort(value: string | undefined): ReasoningEffort | undefined {
   if (!value) return undefined
   const normalized = value.trim().toLowerCase()
-  if (normalized === 'low' || normalized === 'medium' || normalized === 'high' || normalized === 'xhigh') {
+  if (normalized === 'low' || normalized === 'medium' || normalized === 'high' || normalized === 'xhigh' || normalized === 'max') {
     return normalized
   }
   return undefined
@@ -335,61 +404,83 @@ export function parseOpenAICompatibleApiFormat(
   return undefined
 }
 
-function parseModelDescriptor(model: string): ModelDescriptor {
-  const trimmed = model.trim()
+function parseModelIdentity(model: string): {
+  raw: string
+  baseModel: string
+  query: string | undefined
+} {
+  // A trailing [1m] suffix is the client-side 1M-context opt-in (see
+  // has1mContext) — never part of the wire model id or the ?query syntax.
+  // Strip it before parsing so tagged aliases keep their mapping and effort
+  // defaults and the resolved model id stays valid for the backend. The tag
+  // can trail the whole string (`gpt-5.6-sol?reasoning=medium[1m]`) or sit
+  // on the base id (`gpt-5.5[1m]`); both forms are handled.
+  const trimmed = model.trim().replace(/\[1m]$/i, '').trim()
   const queryIndex = trimmed.indexOf('?')
-  if (queryIndex === -1) {
-    const alias = trimmed.toLowerCase() as CodexAlias
+  return {
+    raw: trimmed,
+    baseModel: (queryIndex === -1 ? trimmed : trimmed.slice(0, queryIndex))
+      .trim()
+      .replace(/\[1m]$/i, ''),
+    query: queryIndex === -1 ? undefined : trimmed.slice(queryIndex + 1),
+  }
+}
+
+function parseModelDescriptor(model: string): ModelDescriptor {
+  const { raw, baseModel, query } = parseModelIdentity(model)
+  if (query === undefined) {
+    const alias = baseModel.toLowerCase() as CodexAlias
     const aliasConfig = Object.hasOwn(CODEX_ALIAS_MODELS, alias)
       ? CODEX_ALIAS_MODELS[alias]
       : undefined
     if (aliasConfig) {
       return {
-        raw: trimmed,
+        raw,
         baseModel: aliasConfig.model,
         reasoning: aliasConfig.reasoningEffort
           ? { effort: aliasConfig.reasoningEffort }
           : undefined,
+        reasoningFromAlias: Boolean(aliasConfig.reasoningEffort),
       }
     }
     return {
-      raw: trimmed,
-      baseModel: trimmed,
+      raw,
+      baseModel,
     }
   }
 
-  const baseModel = trimmed.slice(0, queryIndex).trim()
-  const params = new URLSearchParams(trimmed.slice(queryIndex + 1))
+  const params = new URLSearchParams(query)
   const alias = baseModel.toLowerCase() as CodexAlias
   const aliasConfig = Object.hasOwn(CODEX_ALIAS_MODELS, alias)
     ? CODEX_ALIAS_MODELS[alias]
     : undefined
   const resolvedBaseModel = aliasConfig?.model ?? baseModel
+  const queryReasoning = parseReasoningEffort(params.get('reasoning') ?? undefined)
   const reasoning =
-    parseReasoningEffort(params.get('reasoning') ?? undefined) ??
+    queryReasoning ??
     (aliasConfig?.reasoningEffort
       ? { effort: aliasConfig.reasoningEffort }
       : undefined)
   const thinking = parseThinkingType(params.get('thinking') ?? undefined)
 
   return {
-    raw: trimmed,
+    raw,
     baseModel: resolvedBaseModel,
     reasoning: typeof reasoning === 'string' ? { effort: reasoning } : reasoning,
+    reasoningFromAlias:
+      queryReasoning === undefined && Boolean(aliasConfig?.reasoningEffort),
     thinking: thinking ? { type: thinking } : undefined,
   }
 }
 
 export function isCodexAlias(model: string): boolean {
-  const normalized = model.trim().toLowerCase()
-  const base = normalized.split('?', 1)[0] ?? normalized
-  return Object.hasOwn(CODEX_ALIAS_MODELS, base)
+  const { baseModel } = parseModelIdentity(model)
+  return Object.hasOwn(CODEX_ALIAS_MODELS, baseModel.toLowerCase())
 }
 
 function isOpenAICodexShortcutAlias(model: string): boolean {
-  const normalized = model.trim().toLowerCase()
-  const base = normalized.split('?', 1)[0] ?? normalized
-  return OPENAI_CODEX_SHORTCUT_ALIASES.has(base)
+  const { baseModel } = parseModelIdentity(model)
+  return OPENAI_CODEX_SHORTCUT_ALIASES.has(baseModel.toLowerCase())
 }
 
 export function shouldUseCodexTransport(
@@ -413,6 +504,82 @@ function shouldUseGithubResponsesApi(model: string): boolean {
   if (major < 5) return false
   if (normalized.startsWith('gpt-5-mini')) return false
   return true
+}
+
+// GPT-5.4/5.5/5.6 (incl. sol/terra/luna suffixes) reject function tools +
+// reasoning_effort on /v1/chat/completions and must use /v1/responses. An
+// agent CLI always sends tools, so plain OpenAI/Azure users can't otherwise
+// reach these models. Matches gpt-5.4/5.5/5.6 with any non-mini/nano
+// suffix. -mini/-nano variants are excluded as unverified — they keep
+// chat/completions, and the OPENAI_API_FORMAT / profile apiFormat override
+// covers them if they turn out to need /responses. Two-digit minors
+// (gpt-5.10+) are deliberately unmatched: auto-routing unverified future
+// models is the exact risk this predicate exists to avoid. Bare gpt-5,
+// gpt-5-mini, gpt-4.x, o-series, and claude-* stay on chat/completions.
+export function modelRequiresResponsesApi(model: string): boolean {
+  const normalized = model.trim().toLowerCase().split('?', 1)[0] ?? ''
+  return /^gpt-5\.[4-6](?!\d)/.test(normalized) &&
+    !GPT5_MINI_NANO_RE.test(normalized)
+}
+
+// The gpt-5 family boundary: gpt-5, gpt-5-*, gpt-5.x — without matching
+// gpt-50-style ids. Shared by supportsCodexReasoningEffort and the Codex
+// profile model gate so the family shape lives in one place.
+const GPT5_FAMILY_RE = /^gpt-5(?:[.-]|$)/
+const GPT5_MINI_NANO_RE = /(?:^|[-.])(?:mini|nano)(?:[-.]|$)/
+
+// gpt-5 family models the ChatGPT Codex backend can serve. The -mini/-nano
+// tiers are API-only (never exposed through the Codex transport), so a
+// stale gpt-5-mini pick saved under a direct-OpenAI profile must fall back
+// to the Codex profile's default rather than be sent to the backend and 400.
+export function isCodexEligibleGpt5Model(model: string): boolean {
+  const base = model.trim().toLowerCase().split('?', 1)[0] ?? ''
+  return GPT5_FAMILY_RE.test(base) && !GPT5_MINI_NANO_RE.test(base)
+}
+
+// The responses auto-route only fires for the OpenAI first-party surface
+// (the default base, api.openai.com, and its OpenAI-controlled subdomains
+// like the eu./us. regional endpoints) and Azure OpenAI hosts, where
+// /v1/responses is known to exist. Arbitrary OpenAI-compatible gateways
+// (OpenRouter-style proxies) often lack it, so those keep chat/completions
+// unless the user opts in via OPENAI_API_FORMAT / apiFormat.
+function isDefaultOrDirectOpenAIBaseUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl || baseUrl === DEFAULT_OPENAI_BASE_URL) return true
+  try {
+    const hostname = new URL(baseUrl).hostname.toLowerCase()
+    return hostname === 'api.openai.com' || hostname.endsWith('.api.openai.com')
+  } catch {
+    return false
+  }
+}
+
+// Azure-style endpoint detection shared by the responses auto-route gate and
+// the shim's URL/auth handling. OPENAI_AZURE_STYLE=1 forces Azure handling
+// for endpoints whose hostname would not otherwise match (APIM-fronted,
+// private link); hostname-based otherwise (not raw URL) to prevent bypass
+// via path segments like https://evil.com/cognitiveservices.azure.com/.
+export function isAzureStyleBaseUrl(
+  baseUrl: string | undefined,
+  processEnv: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (isEnvTruthy(processEnv.OPENAI_AZURE_STYLE)) return true
+  if (!baseUrl) return false
+  try {
+    const hostname = new URL(baseUrl).hostname
+    return hostname.endsWith('.openai.azure.com') ||
+      hostname.endsWith('.cognitiveservices.azure.com') ||
+      hostname.endsWith('.services.ai.azure.com') ||
+      hostname.endsWith('.inference.ml.azure.com')
+  } catch {
+    return false
+  }
+}
+
+export function baseUrlSupportsResponsesAutoRoute(
+  baseUrl: string | undefined,
+  processEnv: NodeJS.ProcessEnv,
+): boolean {
+  return isDefaultOrDirectOpenAIBaseUrl(baseUrl) || isAzureStyleBaseUrl(baseUrl, processEnv)
 }
 
 export function isLocalProviderUrl(baseUrl: string | undefined): boolean {
@@ -804,12 +971,16 @@ export function resolveProviderRequest(options?: {
   reasoningEffortOverride?: ReasoningEffort
   apiFormat?: OpenAICompatibleApiFormat | string
   processEnv?: NodeJS.ProcessEnv
+  preferBaseUrlRoute?: boolean
 }): ResolvedProviderRequest {
   const processEnv = options?.processEnv ?? process.env
-  const isGithubMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_GITHUB)
-  const isMistralMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_MISTRAL)
-  const isGeminiMode = isEnvTruthy(processEnv.CLAUDE_CODE_USE_GEMINI)
+  const isGithubMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_GITHUB)
+  const isMistralMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_MISTRAL)
+  const isGeminiVertexMode = isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI_VERTEX)
+  const isGeminiMode = isGeminiVertexMode || isEnvTruthy(processEnv.OPENCLAUDE_USE_GEMINI)
+  const geminiVertexModel = getGeminiVertexModel(processEnv)
   const isClinePassMode = Boolean(processEnv.CLINE_API_KEY?.trim())
+  const isApismartMode = hasUsableOpenAICredential(processEnv.APISMART_API_KEY)
   const explicitBaseUrl = asEnvUrl(options?.baseUrl)
 
   const normalizedMistralEnvBaseUrl = asNamedEnvUrl(
@@ -851,10 +1022,31 @@ export function resolveProviderRequest(options?: {
     explicitBaseUrl ?? primaryEnvBaseUrl ?? fallbackEnvBaseUrl
   const hasConcreteNonClinePassBaseUrl =
     Boolean(concreteBaseUrlBeforeDefault) && !isClinePassBaseUrl(concreteBaseUrlBeforeDefault)
+  const hasConcreteClinePassBaseUrl =
+    Boolean(concreteBaseUrlBeforeDefault) && isClinePassBaseUrl(concreteBaseUrlBeforeDefault)
   const effectiveClinePassMode =
-    isClinePassMode && !isGithubMode && !hasConcreteNonClinePassBaseUrl
+    isClinePassMode &&
+    // With no endpoint identity, ApiSmart wins the ambiguous dedicated-key
+    // case. An explicit ClinePass endpoint is authoritative, however: an
+    // ambient ApiSmart key must not suppress CLINE_API_MODEL for that route.
+    (!isApismartMode || hasConcreteClinePassBaseUrl) &&
+    !isGithubMode &&
+    !hasConcreteNonClinePassBaseUrl
   const clinePassDefaultModel = effectiveClinePassMode
     ? getRouteDefaultModel('clinepass')
+    : undefined
+
+  // ApiSmart model selection is only valid when no concrete non-ApiSmart
+  // base URL is explicitly provided via options or env. This prevents stale
+  // APISMART_API_KEY/APISMART_MODEL from overriding an explicit OPENAI_BASE_URL
+  // pointing at a different provider.
+  const hasConcreteNonApismartBaseUrl =
+    Boolean(concreteBaseUrlBeforeDefault) &&
+    !isApismartBaseUrl(concreteBaseUrlBeforeDefault)
+  const effectiveApismartMode =
+    isApismartMode && !isGithubMode && !hasConcreteNonApismartBaseUrl
+  const apismartDefaultModel = effectiveApismartMode
+    ? getRouteDefaultModel('apismart')
     : undefined
 
   const requestedModel =
@@ -862,14 +1054,19 @@ export function resolveProviderRequest(options?: {
     (isMistralMode
       ? processEnv.MISTRAL_MODEL?.trim()
       : isGeminiMode
-        ? processEnv.GEMINI_MODEL?.trim()
+        ? (isGeminiVertexMode ? geminiVertexModel : processEnv.GEMINI_MODEL?.trim())
         : effectiveClinePassMode
           ? processEnv.CLINE_API_MODEL?.trim() ||
             processEnv.OPENAI_MODEL?.trim()
-          : processEnv.OPENAI_MODEL?.trim()) ||
+          : effectiveApismartMode
+            ? asUsableModelEnvValue(processEnv.APISMART_MODEL) ||
+              asUsableModelEnvValue(processEnv.OPENAI_MODEL)
+            : processEnv.OPENAI_MODEL?.trim()) ||
     options?.fallbackModel?.trim() ||
+    (isGeminiVertexMode ? DEFAULT_GEMINI_VERTEX_MODEL : undefined) ||
     (isGeminiMode ? DEFAULT_GEMINI_MODEL : undefined) ||
     clinePassDefaultModel ||
+    apismartDefaultModel ||
     (isGithubMode ? 'github:copilot' : 'codexplan')
   const descriptor = parseModelDescriptor(requestedModel)
 
@@ -877,7 +1074,10 @@ export function resolveProviderRequest(options?: {
     explicitBaseUrl ??
     primaryEnvBaseUrl ??
     fallbackEnvBaseUrl ??
-    (effectiveClinePassMode ? DEFAULT_CLINEPASS_API_BASE_URL : undefined)
+    (effectiveClinePassMode ? DEFAULT_CLINEPASS_API_BASE_URL : undefined) ??
+    (effectiveApismartMode
+      ? getRouteDefaultBaseUrl('apismart') ?? undefined
+      : undefined)
 
   const githubEnterpriseEnvUrl = asGithubEnterpriseEnvUrl(
     processEnv.GITHUB_ENTERPRISE_URL,
@@ -905,9 +1105,19 @@ export function resolveProviderRequest(options?: {
     descriptor.baseModel === envResolvedCodexModel
   const isCodexAliasModel =
     isOpenAICodexShortcutAlias(requestedModel) || requestedMatchesEnvCodexShortcut
+  // A non-shortcut Codex alias launched with no endpoint identity anywhere
+  // still selects the codex_responses transport (shouldUseCodexTransport
+  // treats every alias as Codex once the base URL is absent), leaving it
+  // paired with the public OpenAI fallback URL (#2066). Promote bare-alias
+  // launches to the Codex backend so transport and baseUrl describe one
+  // route. An explicit base URL — even set to the literal default value —
+  // still pins the direct OpenAI route.
+  const isBareCodexAliasLaunch =
+    !isGithubMode && !isCodexAliasModel && !rawBaseUrl && isCodexAlias(requestedModel)
   const hasUserSetBaseUrl = rawBaseUrl && rawBaseUrl !== DEFAULT_OPENAI_BASE_URL
   const finalBaseUrlRaw =
-    !isGithubMode && isCodexAliasModel && !hasUserSetBaseUrl
+    !isGithubMode &&
+    ((isCodexAliasModel && !hasUserSetBaseUrl) || isBareCodexAliasLaunch)
       ? DEFAULT_CODEX_BASE_URL
       : rawBaseUrl
   const finalBaseUrl = normalizeGitlawbOpengatewayBaseUrl(finalBaseUrlRaw)
@@ -958,6 +1168,16 @@ export function resolveProviderRequest(options?: {
           model: resolvedModel,
           treatAsLocal: finalBaseUrl ? isLocalProviderUrl(finalBaseUrl) : false,
         })
+  const explicitBaseUrlRuntimeContext =
+    isGithubMode
+      ? null
+      : resolveOpenAIShimRuntimeContext({
+          processEnv,
+          baseUrl: finalBaseUrl,
+          model: resolvedModel,
+          treatAsLocal: finalBaseUrl ? isLocalProviderUrl(finalBaseUrl) : false,
+          preferBaseUrlRoute: true,
+        })
   const explicitApiFormat =
     isGithubMode
       ? undefined
@@ -967,12 +1187,26 @@ export function resolveProviderRequest(options?: {
     isGithubMode
       ? undefined
       : parseOpenAICompatibleApiFormat(runtimeShimContext?.openaiShimConfig.requiredApiFormat)
+  // An explicitly required chat-completions route cannot be switched to a
+  // different endpoint. Other catalog-required formats retain their existing
+  // precedence over an absent or chat-completions selection.
+  const autoResponsesApiFormat =
+    !isGithubMode &&
+    explicitApiFormat === undefined &&
+    requiredApiFormat === undefined &&
+    modelRequiresResponsesApi(resolvedModel) &&
+    baseUrlSupportsResponsesAutoRoute(finalBaseUrl, processEnv)
+      ? ('responses' as const)
+      : undefined
   const requestedApiFormat =
-    requiredApiFormat &&
-    (explicitApiFormat === undefined || explicitApiFormat === 'chat_completions')
+    requiredApiFormat === 'chat_completions'
       ? requiredApiFormat
-      : explicitApiFormat ??
-        parseOpenAICompatibleApiFormat(runtimeShimContext?.openaiShimConfig.defaultApiFormat)
+      : requiredApiFormat &&
+          (explicitApiFormat === undefined || explicitApiFormat === 'chat_completions')
+        ? requiredApiFormat
+        : explicitApiFormat ??
+          autoResponsesApiFormat ??
+          parseOpenAICompatibleApiFormat(runtimeShimContext?.openaiShimConfig.defaultApiFormat)
   const supportsRequestedApiFormat =
     (requestedApiFormat !== 'responses' && requestedApiFormat !== 'responses_compat') ||
     openAIShimSupportsApiFormatForModel(
@@ -988,9 +1222,56 @@ export function resolveProviderRequest(options?: {
         ? requestedApiFormat
         : 'chat_completions'
 
-  const reasoning = options?.reasoningEffortOverride
+  // Explicit gpt-5.6 alias defaults are Codex-transport-only: off the Codex
+  // transport the 5.6 family's effort metadata is owned by the route catalog
+  // (#1961), and an OPENAI_API_BASE gateway must not inherit the first-party
+  // default. Explicit picks (the /effort override or a ?reasoning= query)
+  // still flow on every transport, and codexplan keeps its existing behavior
+  // of carrying its high default effort everywhere.
+  const requestedReasoning = options?.reasoningEffortOverride
     ? { effort: options.reasoningEffortOverride }
-    : descriptor.reasoning
+    : descriptor.reasoningFromAlias &&
+        transport !== 'codex_responses' &&
+        /^gpt-5\.6(?:-|$|[?[])/i.test(requestedModel.trim())
+      ? undefined
+      : descriptor.reasoning
+  const catalogReasoningLevels =
+    explicitBaseUrlRuntimeContext?.catalogEntry?.modelDescriptorId === 'k3' &&
+    explicitBaseUrlRuntimeContext.catalogEntry.reasoning?.wireFormat === 'reasoning_effort'
+      ? explicitBaseUrlRuntimeContext.catalogEntry.reasoning.levels
+      : undefined
+  const isK3 = catalogReasoningLevels?.includes('max') &&
+    explicitBaseUrlRuntimeContext?.catalogEntry?.modelDescriptorId === 'k3'
+  const normalizedReasoning =
+    isK3 && requestedReasoning?.effort !== undefined
+      ? { effort: KIMI_K3_REASONING_ALIASES[requestedReasoning.effort] }
+      : requestedReasoning
+  const supportsMaxReasoning =
+    catalogReasoningLevels?.includes('max') === true
+  // Claude 5 accepts `max` and `xhigh` as different levels on the Anthropic
+  // Messages path. Chat-completions routes keep the catalog filter, which
+  // drops a bare `max` unless the route lists it. Match override dispatch's
+  // `preferBaseUrlRoute` selection so an explicit Messages override keeps
+  // `max` even when the inherited environment selects another provider route.
+  const endpointRuntimeContext =
+    (options?.preferBaseUrlRoute ?? explicitBaseUrl !== undefined)
+      ? explicitBaseUrlRuntimeContext
+      : runtimeShimContext
+  const usesAnthropicMessages =
+    endpointRuntimeContext?.openaiShimConfig.endpointPath === '/messages'
+  const claude5Max =
+    usesAnthropicMessages &&
+    normalizedReasoning?.effort === 'max' &&
+    isClaude5ModelId(resolvedModel)
+  const reasoning =
+    claude5Max
+      ? normalizedReasoning
+      : (normalizedReasoning?.effort === 'max' && !supportsMaxReasoning) ||
+          (catalogReasoningLevels !== undefined &&
+            normalizedReasoning?.effort !== undefined &&
+            !catalogReasoningLevels.includes(normalizedReasoning.effort))
+        ? undefined
+        : normalizedReasoning
 
   return {
     transport,
@@ -1008,19 +1289,20 @@ export function resolveProviderRequest(options?: {
               ? GITHUB_COPILOT_BASE_URL
               : DEFAULT_OPENAI_BASE_URL))))
       ).replace(/\/+$/, ''),
+    vertexProject: isGeminiVertexMode ? getGeminiVertexProjectId(processEnv) : undefined,
+    vertexLocation: isGeminiVertexMode ? getGeminiVertexLocation(processEnv) : undefined,
     reasoning,
     thinking: descriptor.thinking,
   }
 }
 
 export function getAdditionalModelOptionsCacheScope(): string | null {
-  if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI)) {
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_USE_GEMINI) &&
-        !isEnvTruthy(process.env.CLAUDE_CODE_USE_MISTRAL) &&
-        !isEnvTruthy(process.env.CLAUDE_CODE_USE_GITHUB) &&
-        !isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
-        !isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) &&
-        !isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)) {
+  if (!isEnvTruthy(process.env.OPENCLAUDE_USE_OPENAI)) {
+    const anotherProviderSelected = PROVIDER_SELECTION_FLAGS.some(
+      flag =>
+        flag !== 'OPENCLAUDE_USE_OPENAI' && isEnvTruthy(process.env[flag]),
+    )
+    if (!anotherProviderSelected) {
       return 'firstParty'
     }
     return null
@@ -1324,5 +1606,5 @@ export function supportsCodexReasoningEffort(model: string): boolean {
     return true
   }
 
-  return /^gpt-5(?:[.-]|$)/.test(base)
+  return GPT5_FAMILY_RE.test(base)
 }

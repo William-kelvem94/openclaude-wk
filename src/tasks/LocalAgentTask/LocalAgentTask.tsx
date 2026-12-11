@@ -12,10 +12,13 @@ import { SYNTHETIC_OUTPUT_TOOL_NAME } from '../../tools/SyntheticOutputTool/Synt
 import { asAgentId } from '../../types/ids.js';
 import type { Message } from '../../types/message.js';
 import { createAbortController, createChildAbortController } from '../../utils/abortController.js';
+import { raceAbort } from '../../utils/boundedAsync.js';
+import { AbortError } from '../../utils/errors.js';
 import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { getToolSearchOrReadInfo } from '../../utils/collapseReadSearch.js';
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js';
 import { getAgentTranscriptPath } from '../../utils/sessionStorage.js';
+import { requestAbort } from '../../utils/interruptionTrace.js';
 import { evictTaskOutput, getTaskOutputPath, initTaskOutputAsSymlink } from '../../utils/task/diskOutput.js';
 import { PANEL_GRACE_MS, registerTask, updateTaskState } from '../../utils/task/framework.js';
 import { emitTaskProgress } from '../../utils/task/sdkProgress.js';
@@ -121,6 +124,13 @@ export type LocalAgentTaskState = TaskStateBase & {
   agentType: string;
   model?: string;
   abortController?: AbortController;
+  // Stable across progress/terminal updates, fresh for each registration.
+  registration?: object;
+  outputReady?: Promise<string>;
+  // Destination captured when the producer submitted its latest transcript.
+  outputDestination?: string;
+  // No more transcript writes; completion may still be waiting for output setup.
+  producerFinished?: boolean;
   unregisterCleanup?: () => void;
   error?: string;
   result?: AgentToolResult;
@@ -159,11 +169,14 @@ export function isLocalAgentTask(task: unknown): task is LocalAgentTaskState {
 export function isPanelAgentTask(t: unknown): t is LocalAgentTaskState {
   return isLocalAgentTask(t) && t.agentType !== 'main-session';
 }
-export function queuePendingMessage(taskId: string, msg: string, setAppState: (f: (prev: AppState) => AppState) => void): void {
-  updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => ({
-    ...task,
-    pendingMessages: [...task.pendingMessages, msg]
-  }));
+export function queuePendingMessage(taskId: string, msg: string, setAppState: (f: (prev: AppState) => AppState) => void): boolean {
+  let accepted = false;
+  updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
+    if (task.status !== 'running' || task.producerFinished) return task;
+    accepted = true;
+    return { ...task, pendingMessages: [...task.pendingMessages, msg] };
+  });
+  return accepted;
 }
 
 /**
@@ -271,21 +284,34 @@ export const LocalAgentTask: Task = {
   name: 'LocalAgentTask',
   type: 'local_agent',
   async kill(taskId, setAppState) {
-    killAsyncAgent(taskId, setAppState);
+    killAsyncAgent(taskId, setAppState, { source: 'task_stop' });
   }
 };
 
 /**
  * Kill an agent task. No-op if already killed/completed.
  */
-export function killAsyncAgent(taskId: string, setAppState: SetAppState): void {
+export type AgentKillTrace = {
+  source: string;
+  causalEventId?: string;
+};
+
+export function killAsyncAgent(taskId: string, setAppState: SetAppState, trace: AgentKillTrace = { source: 'agent_cleanup' }): void {
   let killed = false;
   updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
     if (task.status !== 'running') {
       return task;
     }
     killed = true;
-    task.abortController?.abort();
+    if (task.abortController && !task.abortController.signal.aborted) {
+      requestAbort(task.abortController, undefined, {
+        source: trace.source,
+        subsystem: 'local_agent_task',
+        controllerRole: 'background-agent',
+        subagentId: taskId,
+        causalEventId: trace.causalEventId
+      });
+    }
     task.unregisterCleanup?.();
     return {
       ...task,
@@ -293,6 +319,9 @@ export function killAsyncAgent(taskId: string, setAppState: SetAppState): void {
       endTime: Date.now(),
       evictAfter: task.retain ? undefined : Date.now() + PANEL_GRACE_MS,
       abortController: undefined,
+      outputReady: undefined,
+      outputDestination: undefined,
+      producerFinished: undefined,
       unregisterCleanup: undefined,
       selectedAgent: undefined
     };
@@ -306,10 +335,10 @@ export function killAsyncAgent(taskId: string, setAppState: SetAppState): void {
  * Kill all running agent tasks.
  * Used by ESC cancellation in coordinator mode to stop all subagents.
  */
-export function killAllRunningAgentTasks(tasks: Record<string, TaskState>, setAppState: SetAppState): void {
+export function killAllRunningAgentTasks(tasks: Record<string, TaskState>, setAppState: SetAppState, trace: AgentKillTrace): void {
   for (const [taskId, task] of Object.entries(tasks)) {
     if (task.type === 'local_agent' && task.status === 'running') {
-      killAsyncAgent(taskId, setAppState);
+      killAsyncAgent(taskId, setAppState, trace);
     }
   }
 }
@@ -406,15 +435,74 @@ export function updateAgentSummary(taskId: string, summary: string, setAppState:
   }
 }
 
+// Only pending link mutations are retained here. Task records may be killed or
+// evicted while an uncancellable filesystem operation is still running.
+const pendingOutputLinks = new Map<string, Promise<string>>();
+export function initAgentTaskOutput(taskId: string, destination: string): Promise<string> {
+  const previous = pendingOutputLinks.get(taskId);
+  const ready = previous
+    ? previous.catch(() => {}).then(() => initTaskOutputAsSymlink(taskId, destination))
+    : initTaskOutputAsSymlink(taskId, destination);
+  pendingOutputLinks.set(taskId, ready);
+  void ready.finally(() => {
+    if (pendingOutputLinks.get(taskId) === ready) pendingOutputLinks.delete(taskId);
+  }).catch(() => {});
+  return ready;
+}
+
 /**
  * Complete an agent task with result.
  */
-export function completeAgentTask(result: AgentToolResult, setAppState: SetAppState): void {
+export async function completeAgentTask(result: AgentToolResult, setAppState: SetAppState): Promise<boolean> {
   const taskId = result.agentId;
+  let runningTask: LocalAgentTaskState | undefined;
   updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
-    if (task.status !== 'running') {
+    runningTask = task.status === 'running' && !task.abortController?.signal.aborted
+      ? { ...task, registration: task.registration ?? {}, producerFinished: true }
+      : task;
+    return runningTask;
+  });
+  const signal = runningTask?.abortController?.signal;
+  if (signal?.aborted || runningTask?.status === 'killed') throw new AbortError();
+  if (runningTask?.status !== 'running') return false;
+
+  const registration = runningTask.registration;
+  const ownsRegistration = () => {
+    let owns = false;
+    updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
+      owns = task.registration === registration;
+      return task;
+    });
+    return owns;
+  };
+  // Enqueue reconciliation before yielding: a successor must join it even if
+  // cancellation releases this waiter or terminal eviction removes the task.
+  try {
+    let outputReady = runningTask.outputReady;
+    if (runningTask.outputDestination) {
+      outputReady = initAgentTaskOutput(taskId, runningTask.outputDestination);
+      const ready = outputReady;
+      updateTaskState<LocalAgentTaskState>(taskId, setAppState, task =>
+        task.registration === registration ? { ...task, outputReady: ready } : task);
+    }
+    if (outputReady) await raceAbort(outputReady, signal);
+    if (!ownsRegistration()) return false;
+    await raceAbort(evictTaskOutput(taskId), signal);
+  } catch (error) {
+    // Lifecycle error handlers act by ID. An obsolete waiter must not kill or
+    // fail a replacement, including one that has already reached terminal state.
+    if (!ownsRegistration()) return false;
+    if (signal?.aborted) throw new AbortError();
+    throw error;
+  }
+  if (!ownsRegistration()) return false;
+  if (signal?.aborted) throw new AbortError();
+  let completed = false;
+  updateTaskState<LocalAgentTaskState>(taskId, setAppState, task => {
+    if (task.status !== 'running' || task.registration !== registration) {
       return task;
     }
+    completed = true;
     task.unregisterCleanup?.();
     return {
       ...task,
@@ -423,12 +511,14 @@ export function completeAgentTask(result: AgentToolResult, setAppState: SetAppSt
       endTime: Date.now(),
       evictAfter: task.retain ? undefined : Date.now() + PANEL_GRACE_MS,
       abortController: undefined,
+      outputReady: undefined,
+      outputDestination: undefined,
+      producerFinished: undefined,
       unregisterCleanup: undefined,
       selectedAgent: undefined
     };
   });
-  void evictTaskOutput(taskId);
-  // Note: Notification is sent by AgentTool via enqueueAgentNotification
+  return completed;
 }
 
 /**
@@ -447,6 +537,9 @@ export function failAgentTask(taskId: string, error: string, setAppState: SetApp
       endTime: Date.now(),
       evictAfter: task.retain ? undefined : Date.now() + PANEL_GRACE_MS,
       abortController: undefined,
+      outputReady: undefined,
+      outputDestination: undefined,
+      producerFinished: undefined,
       unregisterCleanup: undefined,
       selectedAgent: undefined
     };
@@ -480,10 +573,17 @@ export function registerAsyncAgent({
   parentAbortController?: AbortController;
   toolUseId?: string;
 }): LocalAgentTaskState {
-  void initTaskOutputAsSymlink(agentId, getAgentTranscriptPath(asAgentId(agentId)));
+  const outputReady = initAgentTaskOutput(agentId, getAgentTranscriptPath(asAgentId(agentId)));
+  void outputReady.catch(() => {}); // Completion observes initialization failure.
 
   // Create abort controller - if parent provided, create child that auto-aborts with parent
-  const abortController = parentAbortController ? createChildAbortController(parentAbortController) : createAbortController();
+  const abortController = parentAbortController
+    ? createChildAbortController(parentAbortController, undefined, {
+        subsystem: 'local_agent_task',
+        controllerRole: 'background-agent',
+        subagentId: agentId,
+      })
+    : createAbortController();
   const taskState: LocalAgentTaskState = {
     ...createTaskStateBase(agentId, 'local_agent', description, toolUseId),
     type: 'local_agent',
@@ -493,6 +593,8 @@ export function registerAsyncAgent({
     selectedAgent,
     agentType: selectedAgent.agentType ?? 'general-purpose',
     abortController,
+    registration: {},
+    outputReady,
     retrieved: false,
     lastReportedToolCount: 0,
     lastReportedTokenCount: 0,
@@ -544,7 +646,8 @@ export function registerAgentForeground({
   backgroundSignal: Promise<void>;
   cancelAutoBackground?: () => void;
 } {
-  void initTaskOutputAsSymlink(agentId, getAgentTranscriptPath(asAgentId(agentId)));
+  const outputReady = initAgentTaskOutput(agentId, getAgentTranscriptPath(asAgentId(agentId)));
+  void outputReady.catch(() => {}); // Completion observes initialization failure.
   const abortController = createAbortController();
   const unregisterCleanup = registerCleanup(async () => {
     killAsyncAgent(agentId, setAppState);
@@ -558,6 +661,8 @@ export function registerAgentForeground({
     selectedAgent,
     agentType: selectedAgent.agentType ?? 'general-purpose',
     abortController,
+    registration: {},
+    outputReady,
     unregisterCleanup,
     retrieved: false,
     lastReportedToolCount: 0,

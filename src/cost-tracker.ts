@@ -10,6 +10,10 @@ import {
 } from './services/api/cacheStatsTracker.js'
 import { getAPIProvider, isGithubNativeAnthropicMode } from './utils/model/providers.js'
 import { getRoutingSummaryForDisplay, resetRoutingTally } from './services/api/smartRouting/index.js'
+import {
+  type RecordUsageInput,
+  recordUsageEvent,
+} from './services/usage/ledger.js'
 import { getSettings_DEPRECATED } from './utils/settings/settings.js'
 import {
   addToTotalCostState,
@@ -50,7 +54,6 @@ import {
   getContextWindowForModel,
   getModelMaxOutputTokens,
 } from './utils/context.js'
-import { isFastModeEnabled } from './utils/fastMode.js'
 import { formatDuration, formatNumber } from './utils/format.js'
 import type { FpsMetrics } from './utils/fpsTracker.js'
 import { getCanonicalName } from './utils/model/model.js'
@@ -206,11 +209,18 @@ function formatModelUsage(): string {
     return 'Usage:                 0 input, 0 output'
   }
 
-  // Accumulate usage by short name
-  const usageByShortName: { [shortName: string]: ModelUsage } = {}
+  // Accumulate usage by short name. Null-prototype so an unrecognised custom
+  // provider id that canonicalizes to `__proto__` / `constructor` becomes an
+  // ordinary own key: on a plain object the truthiness check below would read an
+  // inherited Object.prototype member, skip initialization, and mutate it (for
+  // `__proto__`, polluting Object.prototype process-wide), while dropping the
+  // model from the displayed breakdown.
+  const usageByShortName: { [shortName: string]: ModelUsage } = Object.create(
+    null,
+  ) as { [shortName: string]: ModelUsage }
   for (const [model, usage] of Object.entries(modelUsageMap)) {
     const shortName = getCanonicalName(model)
-    if (!usageByShortName[shortName]) {
+    if (!Object.hasOwn(usageByShortName, shortName)) {
       usageByShortName[shortName] = {
         inputTokens: 0,
         outputTokens: 0,
@@ -341,13 +351,23 @@ function addToTotalModelUsage(
   return modelUsage
 }
 
+/**
+ * Request context for the local usage ledger. Callers that make real billed
+ * requests pass it; callers without it (e.g. VCR replays) are not recorded.
+ */
+type UsageRecordingContext = Omit<RecordUsageInput, 'usage' | 'model'>
+
 export function addToTotalSessionCost(
   cost: number,
   usage: Usage,
   model: string,
+  usageContext?: UsageRecordingContext,
 ): number {
   const modelUsage = addToTotalModelUsage(cost, usage, model)
   addToTotalCostState(cost, modelUsage, model)
+  if (usageContext) {
+    recordUsageEvent({ ...usageContext, usage, model })
+  }
 
   // Record normalized cache metrics for REPL display + /cache-stats.
   // Resolved from the current process provider — at this point `usage` has
@@ -367,7 +387,7 @@ export function addToTotalSessionCost(
   recordCacheRequest(cacheMetrics, model)
 
   // Opt-in structured per-request debug log on stderr. Power-user knob, not
-  // shown in the REPL — complements CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT
+  // shown in the REPL — complements OPENCLAUDE_ENABLE_TOKEN_USAGE_ATTACHMENT
   // (which is model-facing). Any truthy value except "0"/"false" enables it.
   if (shouldLogTokenUsageVerbose()) {
     process.stderr.write(
@@ -386,13 +406,13 @@ export function addToTotalSessionCost(
     )
   }
 
-  const attrs =
-    isFastModeEnabled() && usage.speed === 'fast'
-      ? { model, speed: 'fast' }
-      : { model }
-
   let totalCost = cost
+  let advisorIndex = 0
   for (const advisorUsage of getAdvisorUsage(usage)) {
+    const advisorKey = usageContext?.requestKey
+      ? `${usageContext.requestKey}:advisor:${advisorIndex}`
+      : undefined
+    advisorIndex++
     const advisorCost = calculateUSDCost(advisorUsage.model, advisorUsage)
     logEvent('tengu_advisor_tool_token_usage', {
       advisor_model:
@@ -408,6 +428,11 @@ export function addToTotalSessionCost(
       advisorCost,
       advisorUsage,
       advisorUsage.model,
+      usageContext && {
+        ...usageContext,
+        querySource: 'advisor',
+        requestKey: advisorKey,
+      },
     )
   }
   return totalCost

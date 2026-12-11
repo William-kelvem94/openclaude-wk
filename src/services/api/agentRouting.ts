@@ -2,6 +2,14 @@ import type { SettingsJson } from '../../utils/settings/types.js'
 import type { PermissionMode } from '../../utils/permissions/PermissionMode.js'
 import { getAgentModel } from '../../utils/model/agent.js'
 import { isModelAlias } from '../../utils/model/aliases.js'
+import { parseModelFlagValue } from '../../utils/cliArgs.js'
+import { argsBeforeModelOwningSubcommand } from '../../utils/printFlag.js'
+import { resolveRouteIdFromBaseUrl } from '../../integrations/routeMetadata.js'
+import { sanitizeApiKey } from '../../utils/providerSecrets.js'
+import {
+  LEGACY_PROVIDER_SELECTION_FLAGS,
+  PROVIDER_SELECTION_FLAGS,
+} from '../../utils/providerSelectionFlags.js'
 
 /**
  * Provider override resolved from agent routing config.
@@ -35,15 +43,13 @@ export interface AgentRunModelRouting {
 type AgentModelConfig = NonNullable<SettingsJson['agentModels']>[string]
 
 const PROVIDER_ENV_VARS_TO_CLEAR_FOR_OVERRIDE = [
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  ...PROVIDER_SELECTION_FLAGS,
+  // Legacy aliases stay valid during the rename; clearing only the canonical
+  // spelling would leave a stale CLAUDE_CODE_USE_* selector competing with the
+  // agent override.
+  ...LEGACY_PROVIDER_SELECTION_FLAGS,
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
   'NVIDIA_NIM',
   'ANTHROPIC_MODEL',
   'ANTHROPIC_BASE_URL',
@@ -53,9 +59,16 @@ const PROVIDER_ENV_VARS_TO_CLEAR_FOR_OVERRIDE = [
   'MISTRAL_BASE_URL',
   'OPENAI_API_BASE',
   'OPENAI_API_FORMAT',
+  'OPENAI_AZURE_STYLE',
   'OPENAI_AUTH_HEADER',
   'OPENAI_AUTH_SCHEME',
   'OPENAI_AUTH_HEADER_VALUE',
+  'MERGE_GATEWAY_API_KEY',
+  'ORCAROUTER_API_KEY',
+  'RUNCRATE_API_KEY',
+  'CMD_API_KEY',
+  'COMMANDCODE_API_KEY',
+  'COMMAND_CODE_API_KEY',
 ] as const
 
 /**
@@ -317,7 +330,7 @@ export function resolveOutOfProcessTeammateProviderFromCliArgs(
   if (!agentName || !teamName) return null
 
   return resolveOutOfProcessTeammateProvider({
-    cliModel: parseCliFlag(args, '--model'),
+    cliModel: parseModelFlagValue(argsBeforeModelOwningSubcommand(args)),
     agentName,
     agentType: parseCliFlag(args, '--agent-type'),
     settings,
@@ -347,7 +360,7 @@ function parseCliFlag(args: readonly string[], flag: string): string | undefined
  *
  * agentModels entries are OpenAI-compatible routes. Clear competing route
  * selectors and stale model/endpoint/header knobs first because provider
- * detection gives several selectors higher priority than CLAUDE_CODE_USE_OPENAI.
+ * detection gives several selectors higher priority than OPENCLAUDE_USE_OPENAI.
  */
 export function applyAgentProviderOverrideToEnv(
   providerOverride: ProviderOverride,
@@ -357,8 +370,21 @@ export function applyAgentProviderOverrideToEnv(
     delete env[key]
   }
 
-  env.CLAUDE_CODE_USE_OPENAI = '1'
+  env.OPENCLAUDE_USE_OPENAI = '1'
   env.OPENAI_MODEL = providerOverride.model
   env.OPENAI_BASE_URL = providerOverride.baseURL
   env.OPENAI_API_KEY = providerOverride.apiKey
+  if (resolveRouteIdFromBaseUrl(providerOverride.baseURL) === 'orcarouter') {
+    env.ORCAROUTER_API_KEY = providerOverride.apiKey
+  }
+  if (resolveRouteIdFromBaseUrl(providerOverride.baseURL) === 'runcrate') {
+    env.RUNCRATE_API_KEY = providerOverride.apiKey
+  }
+  if (resolveRouteIdFromBaseUrl(providerOverride.baseURL) === 'merge-gateway') {
+    const key = sanitizeApiKey(providerOverride.apiKey)
+    if (key) env.MERGE_GATEWAY_API_KEY = key
+  }
+  if (resolveRouteIdFromBaseUrl(providerOverride.baseURL) === 'commandcode') {
+    env.CMD_API_KEY = providerOverride.apiKey
+  }
 }

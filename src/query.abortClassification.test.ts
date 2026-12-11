@@ -1,3 +1,5 @@
+type QueryEvent = ReturnType<typeof query> extends AsyncGenerator<infer Event> ? Event : never
+import type { Message } from './types/message.js'
 import { describe, expect, test } from 'bun:test'
 import { z } from 'zod/v4'
 
@@ -11,6 +13,16 @@ import {
   INTERRUPT_MESSAGE,
 } from './utils/messages.js'
 import { asSystemPrompt } from './utils/systemPromptType.js'
+import {
+  __getInterruptionTraceSnapshotForTests,
+  __resetInterruptionTraceForTests,
+  __waitForInterruptionTraceFlushForTests,
+  requestAbort,
+} from './utils/interruptionTrace.js'
+import {
+  acquireSharedMutationLock,
+  releaseSharedMutationLock,
+} from './test/sharedMutationLock.js'
 
 const DEFAULT_ABORT = Symbol('default abort')
 
@@ -55,11 +67,10 @@ function makeToolUseContext(tools: Tools = []): QueryParams['toolUseContext'] {
 }
 
 function abort(controller: AbortController, reason: AbortInput): void {
-  if (reason === DEFAULT_ABORT) {
-    controller.abort()
-    return
-  }
-  controller.abort(reason)
+  requestAbort(controller, reason === DEFAULT_ABORT ? undefined : reason, {
+    source: 'query_abort_test',
+    controllerRole: 'query-root',
+  })
 }
 
 function makeBaseParams(
@@ -131,10 +142,10 @@ function makeToolAbortParams(reason: AbortInput): QueryParams {
 }
 
 async function drainWithReturn(params: QueryParams): Promise<{
-  yielded: any[]
-  returned: any
+  yielded: QueryEvent[]
+  returned: ReturnType<typeof query> extends AsyncGenerator<unknown, infer Result> ? Result : never
 }> {
-  const yielded: any[] = []
+  const yielded: QueryEvent[] = []
   const generator = query(params)
   while (true) {
     const next = await generator.next()
@@ -143,33 +154,60 @@ async function drainWithReturn(params: QueryParams): Promise<{
   }
 }
 
-function toolResultContents(yielded: any[]): string[] {
+function toolResultContents(yielded: QueryEvent[]) {
   return yielded.flatMap(message => {
     if (message.type !== 'user' || !Array.isArray(message.message.content)) {
       return []
     }
     return message.message.content
-      .filter((part: any) => part.type === 'tool_result')
-      .map((part: any) => part.content)
+      .filter((part) => part.type === 'tool_result')
+      .map((part) => part.content)
   })
 }
 
-function systemMessages(yielded: any[]) {
+function systemMessages(yielded: QueryEvent[]) {
   return yielded.filter(message => message.type === 'system')
 }
 
-function interruptionMessages(yielded: any[]) {
+function interruptionMessages(yielded: QueryEvent[]) {
   return yielded.filter(
     message =>
       message.type === 'user' &&
       Array.isArray(message.message.content) &&
       message.message.content.some(
-        (part: any) => part.type === 'text' && part.text === INTERRUPT_MESSAGE,
+        (part) => part.type === 'text' && part.text === INTERRUPT_MESSAGE,
       ),
   )
 }
 
 describe('query abort classification', () => {
+  test.serial('links abort classification to the winning root abort', async () => {
+    await acquireSharedMutationLock('query abort classification trace')
+    const originalTrace = process.env.OPENCLAUDE_INTERRUPT_TRACE
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
+    try {
+      await drainWithReturn(makeParams('query-timeout'))
+
+      const trace = __getInterruptionTraceSnapshotForTests()
+      const rootAbort = trace.find(entry => entry.event === 'abort.requested')
+      const classified = trace.find(
+        entry => entry.event === 'query.abort_classified',
+      )
+      expect(rootAbort).toBeDefined()
+      expect(classified).toBeDefined()
+      expect(typeof rootAbort!.eventId).toBe('string')
+      expect(typeof classified!.causalEventId).toBe('string')
+      expect(classified!.causalEventId).toBe(rootAbort!.eventId)
+    } finally {
+      await __waitForInterruptionTraceFlushForTests()
+      __resetInterruptionTraceForTests()
+      if (originalTrace === undefined) delete process.env.OPENCLAUDE_INTERRUPT_TRACE
+      else process.env.OPENCLAUDE_INTERRUPT_TRACE = originalTrace
+      releaseSharedMutationLock()
+    }
+  })
+
   test('query timeout aborts produce timeout transcript text without user interruption', async () => {
     const { yielded, returned } = await drainWithReturn(
       makeParams('query-timeout'),

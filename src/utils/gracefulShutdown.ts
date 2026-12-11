@@ -31,14 +31,25 @@ import {
 } from '../ink/termio/osc.js'
 import { shutdownDatadog } from '../services/analytics/datadog.js'
 import {
+  flushSentry,
+  reportErrorToSentry,
+  SENTRY_FLUSH_TIMEOUT_MS,
+} from './sentry.js'
+import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
 import type { AppState } from '../state/AppState.js'
+import { noteBackgroundSessionTerminationSignal } from './backgroundSessionTermination.js'
 import { runCleanupFunctions } from './cleanupRegistry.js'
 import { createCombinedAbortSignal } from './combinedAbortSignal.js'
+import { hasPrintFlag } from './printFlag.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
+import {
+  flushInterruptionTrace,
+  waitForInterruptionTraceFlush,
+} from './interruptionTrace.js'
 import { isEnvTruthy } from './envUtils.js'
 import { getCurrentSessionTitle, sessionIdExists } from './sessionStorage.js'
 import { sleep } from './sleep.js'
@@ -125,9 +136,9 @@ function cleanupTerminalModes(skipUnmount: boolean = false): void {
     // Clear tab status (OSC 21337) so a stale dot doesn't linger
     if (supportsTabStatus()) writeSync(1, wrapForMultiplexer(CLEAR_TAB_STATUS))
     // Clear terminal title so the tab doesn't show stale session info.
-    // Respect CLAUDE_CODE_DISABLE_TERMINAL_TITLE — if the user opted out of
+    // Respect OPENCLAUDE_DISABLE_TERMINAL_TITLE — if the user opted out of
     // title changes, don't clear their existing title on exit either.
-    if (!isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE)) {
+    if (!isEnvTruthy(process.env.OPENCLAUDE_DISABLE_TERMINAL_TITLE)) {
       if (process.platform === 'win32') {
         process.title = ''
       } else {
@@ -141,6 +152,14 @@ function cleanupTerminalModes(skipUnmount: boolean = false): void {
 }
 
 let resumeHintPrinted = false
+
+/**
+ * Program name the exit-time resume hint prints. OPENCLAUDE_RESUME_HINT_COMMAND
+ * overrides it for wrapped or renamed installs (upstream parity).
+ */
+export function getResumeHintCommand(): string {
+  return process.env.OPENCLAUDE_RESUME_HINT_COMMAND || 'openclaude'
+}
 
 /**
  * Print a hint about how to resume the session.
@@ -178,7 +197,7 @@ function printResumeHint(): void {
       writeSync(
         1,
         chalk.dim(
-          `\nResume this session with:\nopenclaude --resume ${resumeArg}\n`,
+          `\nResume this session with:\n${getResumeHintCommand()} --resume ${resumeArg}\n`,
         ),
       )
       resumeHintPrinted = true
@@ -264,18 +283,21 @@ export const setupGracefulShutdown = memoize(() => {
     // avoid racing with it. Only check print mode — other non-interactive
     // sessions (--sdk-url, --init-only, non-TTY) don't register their own
     // SIGINT handler and need gracefulShutdown to run.
-    if (process.argv.includes('-p') || process.argv.includes('--print')) {
+    if (hasPrintFlag(process.argv)) {
       return
     }
+    noteBackgroundSessionTerminationSignal('SIGINT')
     logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGINT' })
     void gracefulShutdown(0)
   })
   process.on('SIGTERM', () => {
+    noteBackgroundSessionTerminationSignal('SIGTERM')
     logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGTERM' })
     void gracefulShutdown(143) // Exit code 143 (128 + 15) for SIGTERM
   })
   if (process.platform !== 'win32') {
     process.on('SIGHUP', () => {
+      noteBackgroundSessionTerminationSignal('SIGHUP')
       logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGHUP' })
       void gracefulShutdown(129) // Exit code 129 (128 + 1) for SIGHUP
     })
@@ -303,7 +325,7 @@ export const setupGracefulShutdown = memoize(() => {
 
   // Log uncaught exceptions for container observability and analytics
   // Error names (e.g., "TypeError") are not sensitive - safe to log
-  process.on('uncaughtException', error => {
+    process.on('uncaughtException', error => {
     logForDiagnosticsNoPII('error', 'uncaught_exception', {
       error_name: error.name,
       error_message: error.message.slice(0, 2000),
@@ -312,6 +334,10 @@ export const setupGracefulShutdown = memoize(() => {
       error_name:
         error.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
+    // Optional Sentry reporting (env-driven, opt-in). No-op unless
+    // SENTRY_DSN is set; only sends the sanitized message for
+    // TelemetrySafeError instances, never this raw error.
+    reportErrorToSentry(error)
   })
 
   // Log unhandled promise rejections for container observability and analytics
@@ -335,6 +361,10 @@ export const setupGracefulShutdown = memoize(() => {
       error_name:
         errorName as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
+    // Optional Sentry reporting (env-driven, opt-in). No-op unless
+    // SENTRY_DSN is set; only sends the sanitized message for
+    // TelemetrySafeError instances, never this raw rejection reason.
+    reportErrorToSentry(reason)
   })
 })
 
@@ -352,10 +382,11 @@ export function gracefulShutdownSync(
   process.exitCode = exitCode
 
   pendingShutdown = gracefulShutdown(exitCode, reason, options)
-    .catch(error => {
+    .catch(async error => {
       logForDebugging(`Graceful shutdown failed: ${error}`, { level: 'error' })
       cleanupTerminalModes()
       printResumeHint()
+      await flushSentry()
       forceExit(exitCode)
     })
     // Prevent unhandled rejection: forceExit re-throws in test mode,
@@ -423,14 +454,16 @@ export async function gracefulShutdown(
 
   // Failsafe: guarantee process exits even if cleanup hangs (e.g., MCP connections).
   // Runs cleanupTerminalModes first so a hung cleanup doesn't leave the terminal dirty.
-  // Budget = max(5s, hook budget + 3.5s headroom for cleanup + analytics flush).
+  // Budget = max(5s, hook budget + 3.5s cleanup/analytics headroom + Sentry drain).
+  // If cleanup hangs, the failsafe gives Sentry one bounded drain before exit.
   failsafeTimer = setTimeout(
-    code => {
+    async code => {
       cleanupTerminalModes(true)
       printResumeHint()
+      await flushSentry()
       forceExit(code)
     },
-    Math.max(5000, sessionEndTimeoutMs + 3500),
+    Math.max(5000, sessionEndTimeoutMs + 3500 + SENTRY_FLUSH_TIMEOUT_MS),
     exitCode,
   )
   failsafeTimer.unref()
@@ -477,7 +510,7 @@ export async function gracefulShutdown(
   }
 
   // Execute SessionEnd hooks. Bound both the per-hook default timeout and the
-  // overall execution via a single budget (CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS,
+  // overall execution via a single budget (OPENCLAUDE_SESSIONEND_HOOKS_TIMEOUT_MS,
   // default 1.5s). hook.timeout in settings is respected up to this cap.
   const { signal, cleanup } = createCombinedAbortSignal(undefined, {
     timeoutMs: sessionEndTimeoutMs,
@@ -534,6 +567,13 @@ export async function gracefulShutdown(
     }
   }
 
+  // Root interruption traces are queued off the cancellation path so they
+  // cannot delay abort. Drain that queue before the final process exit; the
+  // drain has its own budget so a blocked target cannot stall normal exit.
+  flushInterruptionTrace('graceful_shutdown')
+  await Promise.race([waitForInterruptionTraceFlush(), sleep(500)])
+
+  await flushSentry()
   forceExit(exitCode)
 }
 

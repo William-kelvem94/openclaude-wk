@@ -213,9 +213,7 @@ const McpbPath = lazySchema(() =>
         message: 'MCPB file path must end with .mcpb or .dxt',
       })
       .describe('Path to MCPB file relative to plugin root'),
-    z
-      .string()
-      .url()
+    z.url()
       .refine(url => url.endsWith('.mcpb') || url.endsWith('.dxt'), {
         message: 'MCPB URL must end with .mcpb or .dxt',
       })
@@ -332,9 +330,7 @@ const PluginManifestMetadataSchema = lazySchema(() =>
     author: PluginAuthorSchema()
       .optional()
       .describe('Information about the plugin creator or maintainer'),
-    homepage: z
-      .string()
-      .url()
+    homepage: z.url()
       .optional()
       .describe('Plugin homepage or documentation URL'),
     repository: z.string().optional().describe('Source code repository URL'),
@@ -351,6 +347,12 @@ const PluginManifestMetadataSchema = lazySchema(() =>
       .optional()
       .describe(
         'Plugins that must be enabled for this plugin to function. Bare names (no "@marketplace") are resolved against the declaring plugin\'s own marketplace.',
+      ),
+    engines: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe(
+        'Host version requirements as semver ranges, e.g. { "claude-code": ">=2.1.0" }. Unknown engine names are ignored.',
       ),
   }),
 )
@@ -622,7 +624,7 @@ const PluginManifestMcpServerSchema = lazySchema(() =>
  */
 const PluginUserConfigOptionSchema = lazySchema(() =>
   z
-    .object({
+    .strictObject({
       type: z
         .enum(['string', 'number', 'boolean', 'directory', 'file'])
         .describe('Type of the configuration value'),
@@ -652,8 +654,7 @@ const PluginUserConfigOptionSchema = lazySchema(() =>
         ),
       min: z.number().optional().describe('Minimum value (number type only)'),
       max: z.number().optional().describe('Maximum value (number type only)'),
-    })
-    .strict(),
+    }),
 )
 
 /**
@@ -708,7 +709,7 @@ const PluginManifestChannelsSchema = lazySchema(() =>
     channels: z
       .array(
         z
-          .object({
+          .strictObject({
             server: z
               .string()
               .min(1)
@@ -728,8 +729,7 @@ const PluginManifestChannelsSchema = lazySchema(() =>
                 'Fields to prompt the user for when enabling this plugin in assistant mode. ' +
                   'Saved values are substituted into ${user_config.KEY} references in the mcpServers env.',
               ),
-          })
-          .strict(),
+          }),
       )
       .describe(
         'Channels this plugin provides. Each entry declares an MCP server as a message channel ' +
@@ -803,7 +803,9 @@ export const LspServerConfigSchema = lazySchema(() =>
       .int()
       .positive()
       .optional()
-      .describe('Maximum time to wait for server startup (milliseconds)'),
+      .describe(
+        'Maximum time to wait for each server startup phase (default: 30000 milliseconds)',
+      ),
     shutdownTimeout: z
       .number()
       .int()
@@ -943,7 +945,7 @@ export const MarketplaceSourceSchema = lazySchema(() =>
   z.discriminatedUnion('source', [
     z.object({
       source: z.literal('url'),
-      url: z.string().url().describe('Direct URL to marketplace.json file'),
+      url: z.url().describe('Direct URL to marketplace.json file'),
       headers: z
         .record(z.string(), z.string())
         .optional()
@@ -1030,7 +1032,11 @@ export const MarketplaceSourceSchema = lazySchema(() =>
           'Regex pattern to match the host/domain extracted from any marketplace source type. ' +
             'For github sources, matches against "github.com". For git sources (SSH or HTTPS), ' +
             'extracts the hostname from the URL. Use in strictKnownMarketplaces to allow all ' +
-            'marketplaces from a specific host (e.g., "^github\\.mycompany\\.com$").',
+            'marketplaces from a specific host (e.g., "^github\\.mycompany\\.com$"). ' +
+            'The pattern must match the ENTIRE host: it is anchored before use, so ' +
+            '"github\\.mycompany\\.com" cannot be satisfied by a lookalike host such as ' +
+            '"github.mycompany.com.evil.example". Use an explicit wildcard (e.g. ' +
+            '".*\\.mycompany\\.com") to allow subdomains.',
         ),
     }),
     z.object({
@@ -1112,9 +1118,7 @@ export const PluginSourceSchema = lazySchema(() =>
           .string()
           .optional()
           .describe('Specific version or version range (e.g., ^1.0.0, ~2.1.0)'),
-        registry: z
-          .string()
-          .url()
+        registry: z.url()
           .optional()
           .describe(
             'Custom NPM registry URL (defaults to using system default, likely npmjs.org)',
@@ -1131,9 +1135,7 @@ export const PluginSourceSchema = lazySchema(() =>
           .string()
           .optional()
           .describe('Version specifier (e.g., ==1.0.0, >=2.0.0, <3.0.0)'),
-        registry: z
-          .string()
-          .url()
+        registry: z.url()
           .optional()
           .describe(
             'Custom PyPI registry URL (defaults to using system default, likely pypi.org)',
@@ -1320,45 +1322,179 @@ export const PluginMarketplaceEntrySchema = lazySchema(() =>
     }),
 )
 
+/** Plugin source kinds PluginSourceSchema accepts as object sources. */
+const supportedPluginSourceKinds = lazySchema<Set<string>>(() =>
+  new Set(
+    PluginSourceSchema().options.flatMap(option =>
+      option instanceof z.ZodObject ? [option.shape.source.value] : [],
+    ),
+  ),
+)
+
+/**
+ * The source kind of a marketplace entry this build cannot install, or null.
+ *
+ * Anthropic can add a plugin source type to its official marketplace at any
+ * time (for example `source: "command"` on 2026-11-06). A marketplace is
+ * validated as a whole, so one such entry made every plugin in that
+ * marketplace unavailable (#2604). Such an entry is one whose source is an
+ * object with an unrecognized `source` kind; PluginMarketplaceSchema drops it
+ * so the other entries stay installable. Relative-path (string) sources and
+ * every source kind PluginSourceSchema knows are supported. An entry with a
+ * supported source is returned as null even when its other fields are
+ * malformed, so those still fail validation for the whole marketplace.
+ */
+export function unsupportedPluginSourceKind(entry: unknown): string | null {
+  const record =
+    entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+      ? (entry as { source?: unknown })
+      : undefined
+  const source = record?.source
+  if (source === null || Array.isArray(source)) {
+    return null
+  }
+  const kind = (source as { source?: unknown } | undefined)?.source
+  return typeof kind === 'string' && !supportedPluginSourceKinds().has(kind)
+    ? kind
+    : null
+}
+
+/**
+ * The marketplace entries PluginMarketplaceSchema drops, with the unsupported
+ * source kind of each, in manifest order.
+ */
+export function findUnsupportedSourcePlugins(
+  plugins: readonly unknown[],
+): Array<{ name: string; source: string }> {
+  const unsupported: Array<{ name: string; source: string }> = []
+  for (const entry of plugins) {
+    const source = unsupportedPluginSourceKind(entry)
+    if (source !== null) {
+      unsupported.push({
+        name:
+          typeof (entry as { name?: unknown }).name === 'string'
+            ? (entry as { name: string }).name
+            : '<unnamed>',
+        source,
+      })
+    }
+  }
+  return unsupported
+}
+
+/**
+ * Fields of a marketplace manifest that PluginMarketplaceSchema accepts.
+ *
+ * Shared by PluginMarketplaceSchema (which derives `plugins` and
+ * `unsupportedSourcePlugins`, see below) and PluginMarketplaceObjectSchema.
+ */
+const MarketplaceManifestFields = {
+  name: MarketplaceNameSchema(),
+  owner: PluginAuthorSchema().describe(
+    'Marketplace maintainer or curator information',
+  ),
+  forceRemoveDeletedPlugins: z
+    .boolean()
+    .optional()
+    .describe(
+      'When true, plugins removed from this marketplace will be automatically uninstalled and flagged for users',
+    ),
+  metadata: z
+    .object({
+      pluginRoot: z
+        .string()
+        .optional()
+        .describe('Base path for relative plugin sources'),
+      version: z.string().optional().describe('Marketplace version'),
+      description: z.string().optional().describe('Marketplace description'),
+    })
+    .optional()
+    .describe('Optional marketplace metadata'),
+  allowCrossMarketplaceDependenciesOn: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Marketplace names whose plugins may be auto-installed as dependencies. Only the root marketplace's allowlist applies \u2014 no transitive trust.",
+    ),
+}
+
+/**
+ * A parsed marketplace: every `plugins` entry has a source this build can
+ * install, and `unsupportedSourcePlugins` names the manifest entries that were
+ * left out for that reason.
+ */
+export const PluginMarketplaceObjectSchema = lazySchema(() =>
+  z.object({
+    ...MarketplaceManifestFields,
+    plugins: z
+      .array(PluginMarketplaceEntrySchema())
+      .describe('Collection of available plugins in this marketplace'),
+    unsupportedSourcePlugins: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Names of manifest entries whose plugin source kind this build cannot install',
+      ),
+  }),
+)
+
 /**
  * Schema for plugin marketplace configuration
  *
  * Defines the structure for curated collections of plugins that can
  * be discovered and installed from a central repository.
+ *
+ * Anthropic can add a plugin source type to its official marketplace at any
+ * time (for example `source: "command"` on 2026-11-06). A marketplace is
+ * validated as a whole, so one such entry made every plugin in that
+ * marketplace unavailable (#2604). An entry with an unsupported source kind
+ * is moved to `unsupportedSourcePlugins` instead of failing the marketplace.
+ * The names are kept, not only dropped, because a marketplace with
+ * `forceRemoveDeletedPlugins` uninstalls installed plugins that are missing
+ * from `plugins` (pluginBlocklist.ts); an entry that is still listed upstream
+ * must not count as removed. The value is recomputed from `plugins` on every
+ * parse, so a value supplied by the manifest or by an earlier parse is ignored.
  */
 export const PluginMarketplaceSchema = lazySchema(() =>
-  z.object({
-    name: MarketplaceNameSchema(),
-    owner: PluginAuthorSchema().describe(
-      'Marketplace maintainer or curator information',
-    ),
-    plugins: z
-      .array(PluginMarketplaceEntrySchema())
-      .describe('Collection of available plugins in this marketplace'),
-    forceRemoveDeletedPlugins: z
-      .boolean()
-      .optional()
-      .describe(
-        'When true, plugins removed from this marketplace will be automatically uninstalled and flagged for users',
-      ),
-    metadata: z
-      .object({
-        pluginRoot: z
-          .string()
-          .optional()
-          .describe('Base path for relative plugin sources'),
-        version: z.string().optional().describe('Marketplace version'),
-        description: z.string().optional().describe('Marketplace description'),
+  z
+    .object({
+      ...MarketplaceManifestFields,
+      plugins: z.array(z.unknown()),
+    })
+    .superRefine((marketplace, ctx) => {
+      // Validate before filtering so diagnostics retain the original indices.
+      marketplace.plugins.forEach((entry, index) => {
+        if (
+          unsupportedPluginSourceKind(entry) !== null &&
+          PluginMarketplaceEntrySchema().shape.name.safeParse(
+            (entry as { name?: unknown }).name,
+          ).success
+        ) return
+        const result = PluginMarketplaceEntrySchema().safeParse(entry)
+        if (!result.success) {
+          for (const issue of result.error.issues) {
+            ctx.addIssue({ ...issue, path: ['plugins', index, ...issue.path] })
+          }
+        }
       })
-      .optional()
-      .describe('Optional marketplace metadata'),
-    allowCrossMarketplaceDependenciesOn: z
-      .array(z.string())
-      .optional()
-      .describe(
-        "Marketplace names whose plugins may be auto-installed as dependencies. Only the root marketplace's allowlist applies \u2014 no transitive trust.",
-      ),
-  }),
+    })
+    .transform((marketplace): z.input<ReturnType<typeof PluginMarketplaceObjectSchema>> => {
+      const unsupported = findUnsupportedSourcePlugins(marketplace.plugins)
+      return {
+        ...marketplace,
+        // Validated by PluginMarketplaceObjectSchema below.
+        plugins: marketplace.plugins.filter(entry => {
+          if (unsupportedPluginSourceKind(entry) === null) return true
+          // An entry without a valid identity cannot safely be excluded: the
+          // delisting check must not act on an incomplete set of names.
+          return !PluginMarketplaceEntrySchema().shape.name.safeParse(
+            (entry as { name?: unknown }).name,
+          ).success
+        }) as PluginMarketplaceEntry[],
+        unsupportedSourcePlugins: unsupported.map(plugin => plugin.name),
+      }
+    })
+    .pipe(PluginMarketplaceObjectSchema()),
 )
 
 /**

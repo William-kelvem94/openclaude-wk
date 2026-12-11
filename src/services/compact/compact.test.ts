@@ -1,21 +1,29 @@
 import {
   afterAll,
   afterEach,
-  beforeAll,
   beforeEach,
   describe,
   expect,
   mock,
+  spyOn,
   test,
+  vi,
 } from 'bun:test'
 import { randomUUID } from 'crypto'
+import { unlink } from 'fs/promises'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../../test/sharedMutationLock.js'
 import type { Message } from '../../types/message.js'
-import * as realConfig from '../../utils/config.js'
+import {
+  __getInterruptionTraceSnapshotForTests,
+  __resetInterruptionTraceForTests,
+  __waitForInterruptionTraceFlushForTests,
+} from '../../utils/interruptionTrace.js'
 
 // Several earlier test files in the smoke suite call
 // mock.module('../../utils/model/providers.js', ...) to stub getAPIProvider.
@@ -23,27 +31,19 @@ import * as realConfig from '../../utils/config.js'
 // NOT clear it, so the cached bare-path import of providers.js inside betas.ts
 // (which compact.ts transitively imports) resolves to that stub unless we
 // override it. We import the real providers module through a cache-busting URL
-// and re-register it under the bare specifier at module level.
+// and register it under the bare specifier while this suite holds the shared
+// mutation lock.
 const _realProvidersModule = await import(
   `../../utils/model/providers.js?real=${Date.now()}-${Math.random()}`
 )
-mock.module('../../utils/model/providers.js', () => ({
-  getAPIProvider: _realProvidersModule.getAPIProvider,
-  usesAnthropicAccountFlow: _realProvidersModule.usesAnthropicAccountFlow,
-  isGithubNativeAnthropicMode: _realProvidersModule.isGithubNativeAnthropicMode,
-  getAPIProviderForStatsig: _realProvidersModule.getAPIProviderForStatsig,
-  isFirstPartyAnthropicBaseUrl: _realProvidersModule.isFirstPartyAnthropicBaseUrl,
-}))
 
-// Pre-import the real diskOutput module so we can restore it in afterAll
-// (compact's mock of getTaskOutputPath leaks and breaks BashTool tests).
-const _realDiskOutputModule = await import(
-  `../../utils/task/diskOutput.js?real=${Date.now()}-${Math.random()}`
-)
 // Pre-import real modules that compact stubs but downstream tests need
 // (goal continuation controller, runAgent provider routing).
 const _realMessagesModule = await import(
   `../../utils/messages.js?real=${Date.now()}-${Math.random()}`
+)
+const _realSystemFactoriesModule = await import(
+  `../../utils/messages/systemFactories.js?real=${Date.now()}-${Math.random()}`
 )
 const _realSlowOperationsModule = await import(
   `../../utils/slowOperations.js?real=${Date.now()}-${Math.random()}`
@@ -69,6 +69,92 @@ const _realConfigModule = await import(
 const _realProjectInstructionsModule = await import(
   `../../utils/projectInstructions.js?real=${Date.now()}-${Math.random()}`
 )
+const _realTokenEstimationModule = await import(
+  `../tokenEstimation.js?real=${Date.now()}-${Math.random()}`
+)
+const _realClaudeApiModule = await import(
+  `../api/claude.js?real=${Date.now()}-${Math.random()}`
+)
+const _realGrowthBookModule = await import(
+  `../analytics/growthbook.js?real=${Date.now()}-${Math.random()}`
+)
+const _realContextModule = await import(
+  `../../utils/context.js?real=${Date.now()}-${Math.random()}`
+)
+const _realErrorsModule = await import(
+  `../../utils/errors.js?real=${Date.now()}-${Math.random()}`
+)
+const _realTokensModule = await import(
+  `../../utils/tokens.js?real=${Date.now()}-${Math.random()}`
+)
+const compactTestTaskOutputPath = join(
+  tmpdir(),
+  `openclaude-compact-test-${process.pid}-${randomUUID()}`,
+)
+
+const COMPACT_STUB_MODULES = [
+  '../analytics/growthbook.js',
+  '../analytics/index.js',
+  '../api/claude.js',
+  '../api/errors.js',
+  '../api/promptCacheBreakDetection.js',
+  '../api/withRetry.js',
+  '../tokenEstimation.js',
+  '../../bootstrap/state.js',
+  '../../tools/FileReadTool/FileReadTool.js',
+  '../../tools/FileReadTool/prompt.js',
+  '../../tools/ToolSearchTool/ToolSearchTool.js',
+  '../../utils/attachments.js',
+  '../../utils/auth.js',
+  '../../utils/config.js',
+  '../../utils/context.js',
+  '../../utils/contextAnalysis.js',
+  '../../utils/debug.js',
+  '../../utils/errors.js',
+  '../../utils/fileStateCache.js',
+  '../../utils/forkedAgent.js',
+  '../../utils/hooks.js',
+  '../../utils/log.js',
+  '../../utils/memory/types.js',
+  '../../utils/messages.js',
+  '../../utils/messages/systemFactories.js',
+  '../../utils/model/model.js',
+  '../../utils/model/providers.js',
+  '../../utils/model/modelSupportOverrides.js',
+  '../../utils/path.js',
+  '../../utils/plans.js',
+  '../../utils/projectInstructions.js',
+  '../../utils/sessionActivity.js',
+  '../../utils/sessionStart.js',
+  '../../utils/sessionStorage.js',
+  '../../utils/settings/settings.js',
+  '../../utils/sleep.js',
+  '../../utils/slowOperations.js',
+  '../../utils/systemPromptType.js',
+  '../../utils/task/diskOutput.js',
+  '../../utils/tokens.js',
+  '../../utils/toolSearch.js',
+  './grouping.js',
+  './prompt.js',
+] as const
+let realCompactStubModules: Map<string, object> | undefined
+let hasSharedMutationLock = false
+
+async function captureRealCompactStubModules(): Promise<Map<string, object>> {
+  if (!realCompactStubModules) {
+    realCompactStubModules = new Map(
+      await Promise.all(
+        COMPACT_STUB_MODULES.map(async specifier =>
+          [
+            specifier,
+            await import(`${specifier}?real=${Date.now()}-${Math.random()}`),
+          ] as const,
+        ),
+      ),
+    )
+  }
+  return realCompactStubModules
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -194,15 +280,15 @@ function cacheSafeParams(messages: Message[]) {
 // before this one in the smoke suite). Each test starts with a clean slate and
 // sets only the vars it explicitly needs.
 const PROVIDER_ENV_KEYS = [
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED',
-  'CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_FOUNDRY',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
   'MINIMAX_API_KEY',
   'XAI_API_KEY',
   'VENICE_API_KEY',
@@ -212,6 +298,7 @@ const PROVIDER_ENV_KEYS = [
   // key is interpreted as 'firstParty' by getAPIProvider because the
   // 'fireworks' route has no switch case in that function.
   'FIREWORKS_API_KEY',
+  'LONGCAT_API_KEY',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
   'OPENAI_API_BASE',
@@ -220,7 +307,7 @@ const PROVIDER_ENV_KEYS = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_MODEL',
   'USER_TYPE',
-  'CLAUDE_CODE_ENTRYPOINT',
+  'OPENCLAUDE_ENTRYPOINT',
 ] as const
 
 function clearProviderEnv(): void {
@@ -242,7 +329,7 @@ function clearProviderEnv(): void {
  *
  * **Provider gate control via environment variables:**
  * - The `isAnthropicProvider()` gate is tested by setting provider env vars
- *   (e.g. CLAUDE_CODE_USE_OPENAI=1) instead of mocking betas.ts. This avoids
+ *   (e.g. OPENCLAUDE_USE_OPENAI=1) instead of mocking betas.ts. This avoids
  *   mock.module() leaks that cause CI failures in other test files.
  *
  * **Defensive stubs** (prevent transitive import/side-effect failures):
@@ -261,8 +348,12 @@ export type CompactMockOptions = {
   getGlobalConfig?: ReturnType<typeof mock>
   /** Override for queryModelWithStreaming(), to inspect the model/options passed in. */
   queryModelWithStreaming?: ReturnType<typeof mock>
+  /** Override for normalizeMessagesForAPI() when a test needs the real projection. */
+  normalizeMessagesForAPI?: (msgs: Message[]) => Message[]
   /** Override for getMaxOutputTokensForModel(). */
   getMaxOutputTokensForModel?: ReturnType<typeof mock>
+  /** Spy on generateFileAttachment to inspect the read context it receives. */
+  generateFileAttachment?: ReturnType<typeof mock>
 }
 
 /**
@@ -275,12 +366,26 @@ export type CompactMockOptions = {
  * mocks that the provider gate test specifically depends on; all others are
  * DEFENSIVE (prevent transitive import / side-effect / I/O failures).
  */
-function registerCommonCompactStubs(options: CompactMockOptions = {}) {
+async function registerCommonCompactStubs(options: CompactMockOptions = {}) {
   mock.restore()
+
+  const [config, path, settings, model] = await Promise.all([
+    import('../../utils/config.js'),
+    import('../../utils/path.js'),
+    import('../../utils/settings/settings.js'),
+    import('../../utils/model/model.js'),
+  ])
+  spyOn(config, 'getMemoryPath').mockReturnValue('/tmp/memory')
+  if (options.getGlobalConfig) {
+    spyOn(config, 'getGlobalConfig').mockImplementation(options.getGlobalConfig)
+  }
+  spyOn(path, 'expandPath').mockImplementation((p: string) => p)
+  spyOn(settings, 'getInitialSettings').mockReturnValue({})
+  spyOn(model, 'getCanonicalName').mockImplementation((m: string) => m)
 
   // --- Provider gate control ---
   // The isAnthropicProvider() gate is exercised via environment variables
-  // (e.g. CLAUDE_CODE_USE_OPENAI=1) instead of mock.module() on betas.ts.
+  // (e.g. OPENCLAUDE_USE_OPENAI=1) instead of mock.module() on betas.ts.
   // This avoids mock.module() leaks that cause CI failures in other test
   // files (betas.test.ts, autoCompact.test.ts) that import the real module.
   // The beforeEach hook already calls clearProviderEnv(), so each test
@@ -347,36 +452,21 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
 
   // --- Message helpers (DEFENSIVE — stub just enough) ---
   mock.module('../../utils/messages.js', () => ({
-    createUserMessage: mock(
-      (opts: { content: string; isCompactSummary?: boolean }) => ({
-        type: 'user' as const,
-        message: { role: 'user' as const, content: opts.content },
-        uuid: `msg-${Math.random()}`,
-        timestamp: new Date().toISOString(),
-        isCompactSummary: opts.isCompactSummary ?? false,
-      }),
-    ),
+    createUserMessage: _realMessagesModule.createUserMessage,
     createCompactBoundaryMessage: mock(() => ({
       type: 'system' as const,
       message: { role: 'system' as const, content: '' },
       uuid: `sys-${Math.random()}`,
       timestamp: new Date().toISOString(),
     })),
-    getAssistantMessageText: mock(
-      (msg: Message) =>
-        typeof msg.message.content === 'string'
-          ? msg.message.content
-          : (Array.isArray(msg.message.content) &&
-              msg.message.content[0]?.type === 'text')
-            ? msg.message.content[0].text
-            : '',
-    ),
+    getAssistantMessageText: _realMessagesModule.getAssistantMessageText,
     getLastAssistantMessage: mock(
       (msgs: Message[]) => msgs.findLast(m => m.type === 'assistant') ?? null,
     ),
     getMessagesAfterCompactBoundary: mock((msgs: Message[]) => msgs),
     isCompactBoundaryMessage: mock(() => false),
-    normalizeMessagesForAPI: mock((msgs: Message[]) => msgs),
+    normalizeMessagesForAPI:
+      options.normalizeMessagesForAPI ?? mock((msgs: Message[]) => msgs),
     selectToolPairSafeMessageRange:
       _realMessagesModule.selectToolPairSafeMessageRange,
   }))
@@ -438,18 +528,10 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
     groupMessagesByApiRound: mock((msgs: Message[]) => [msgs]),
   }))
 
-  // --- Config (DEFENSIVE) ---
-  mock.module('../../utils/config.js', () => ({
-    ..._realConfigModule,
-    getMemoryPath: mock(() => '/tmp/memory'),
-    ...(options.getGlobalConfig
-      ? { getGlobalConfig: options.getGlobalConfig }
-      : {}),
-  }))
-
   // --- File state cache (DEFENSIVE) ---
   mock.module('../../utils/fileStateCache.js', () => ({
     cacheToObject: mock(() => ({})),
+    createFileStateCacheWithSizeLimit: mock(() => new Map()),
   }))
 
   // --- Session storage (DEFENSIVE) ---
@@ -459,11 +541,14 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
   }))
 
   // --- Session start hooks (DEFENSIVE) ---
+  const processSessionStartHooks = mock(async () => [])
   mock.module('../../utils/sessionStart.js', () => ({
-    processSessionStartHooks: mock(async () => []),
+    processSessionStartHooks,
   }))
 
   // --- Attachments (DEFENSIVE) ---
+  const generateFileAttachment =
+    options.generateFileAttachment ?? mock(async () => ({}))
   mock.module('../../utils/attachments.js', () => ({
     createAttachmentMessage: mock(() => ({
       type: 'attachment' as const,
@@ -471,7 +556,7 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
       uuid: `att-${Math.random()}`,
       timestamp: new Date().toISOString(),
     })),
-    generateFileAttachment: mock(() => ({})),
+    generateFileAttachment,
     getAgentListingDeltaAttachment: mock(() => []),
     getDeferredToolsDeltaAttachment: mock(() => []),
     getMcpInstructionsDeltaAttachment: mock(() => []),
@@ -481,12 +566,6 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
   mock.module('../../utils/plans.js', () => ({
     getPlan: mock(() => null),
     getPlanFilePath: mock(() => '/tmp/plan'),
-  }))
-
-  // --- Path (DEFENSIVE) ---
-  mock.module('../../utils/path.js', () => ({
-    ..._realPathModule,
-    expandPath: mock((p: string) => p),
   }))
 
   // --- Sleep (DEFENSIVE) ---
@@ -556,7 +635,7 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
 
   // --- Task output (DEFENSIVE) ---
   mock.module('../../utils/task/diskOutput.js', () => ({
-    getTaskOutputPath: mock(() => '/tmp/task'),
+    getTaskOutputPath: mock(() => compactTestTaskOutputPath),
   }))
 
   // --- Errors (DEFENSIVE) ---
@@ -574,19 +653,7 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
     get3PModelCapabilityOverride: mock(() => undefined),
   }))
 
-  // --- Settings (DEFENSIVE) ---
-  mock.module('../../utils/settings/settings.js', () => ({
-    ..._realSettingsModule,
-    getInitialSettings: mock(() => ({})),
-  }))
-
-  // --- Model (DEFENSIVE) ---
-  mock.module('../../utils/model/model.js', () => ({
-    ..._realModelModule,
-    getCanonicalName: mock((m: string) => m),
-  }))
-
-  return { runForkedAgent }
+  return { runForkedAgent, processSessionStartHooks, generateFileAttachment }
 }
 
 /**
@@ -594,7 +661,7 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
  *
  * **Provider gate control via environment variables:**
  * - The `isAnthropicProvider()` gate is exercised by setting provider env vars
- *   (e.g. CLAUDE_CODE_USE_OPENAI=1) in the test body, rather than via mock
+ *   (e.g. OPENCLAUDE_USE_OPENAI=1) in the test body, rather than via mock
  *   options. The beforeEach hook calls clearProviderEnv() so each test starts
  *   with a clean provider state and the real betas.ts / providers.ts read
  *   live env vars.
@@ -610,12 +677,12 @@ function registerCommonCompactStubs(options: CompactMockOptions = {}) {
  *   trigger hundreds of failed transitive resolution steps.
  */
 async function importCompact(options: CompactMockOptions = {}) {
-  const { runForkedAgent } = registerCommonCompactStubs(options)
+  const stubs = await registerCommonCompactStubs(options)
 
   // Dynamic import with cache-busting so each test gets fresh module state
   const nonce = `${Date.now()}-${Math.random()}`
   const mod = await import(`./compact.ts?test=${nonce}`)
-  return { ...mod, runForkedAgent }
+  return { ...mod, ...stubs }
 }
 
 // ---------------------------------------------------------------------------
@@ -624,45 +691,51 @@ async function importCompact(options: CompactMockOptions = {}) {
 
 beforeEach(async () => {
   await acquireSharedMutationLock('services/compact/compact.test.ts')
-  clearProviderEnv()
+  hasSharedMutationLock = true
+  try {
+    await captureRealCompactStubModules()
+    mock.module('../../utils/model/providers.js', () => ({
+      ..._realProvidersModule,
+    }))
+    clearProviderEnv()
+  } catch (error) {
+    releaseSharedMutationLock()
+    hasSharedMutationLock = false
+    throw error
+  }
 })
 
-afterEach(() => {
+afterEach(async () => {
+  if (!hasSharedMutationLock) {
+    return
+  }
   try {
-    mock.restore()
-    clearProviderEnv()
+    await restoreCompactTestMocks()
   } finally {
     releaseSharedMutationLock()
+    hasSharedMutationLock = false
   }
 })
 
 // Safety net: scrub provider env vars and restore mocks after all tests in
 // this file finish, so nothing leaks into subsequent test files.
-afterAll(async () => {
+async function restoreCompactTestMocks() {
   mock.restore()
   clearProviderEnv()
-  // The compact test registers many mock.module() stubs that persist
-  // process-wide. Restore the real implementations so downstream test files
-  // (goal controller, runAgent routing, BashTool) get correct behaviour.
-  mock.module('../../utils/task/diskOutput.js', () => ({
-    getTaskOutputDir: _realDiskOutputModule.getTaskOutputDir,
-    getTaskOutputPath: _realDiskOutputModule.getTaskOutputPath,
-    initTaskOutput: _realDiskOutputModule.initTaskOutput,
-    initTaskOutputAsSymlink: _realDiskOutputModule.initTaskOutputAsSymlink,
-    appendTaskOutput: _realDiskOutputModule.appendTaskOutput,
-    flushTaskOutput: _realDiskOutputModule.flushTaskOutput,
-    evictTaskOutput: _realDiskOutputModule.evictTaskOutput,
-    getTaskOutputDelta: _realDiskOutputModule.getTaskOutputDelta,
-    getTaskOutput: _realDiskOutputModule.getTaskOutput,
-    getTaskOutputSize: _realDiskOutputModule.getTaskOutputSize,
-    cleanupTaskOutput: _realDiskOutputModule.cleanupTaskOutput,
-    _clearOutputsForTest: _realDiskOutputModule._clearOutputsForTest,
-    _resetTaskOutputDirForTest: _realDiskOutputModule._resetTaskOutputDirForTest,
-    DiskTaskOutput: _realDiskOutputModule.DiskTaskOutput,
-    MAX_TASK_OUTPUT_BYTES: _realDiskOutputModule.MAX_TASK_OUTPUT_BYTES,
-    MAX_TASK_OUTPUT_BYTES_DISPLAY: _realDiskOutputModule.MAX_TASK_OUTPUT_BYTES_DISPLAY,
-  }))
+  const realCompactStubModules = await captureRealCompactStubModules()
+  for (const specifier of COMPACT_STUB_MODULES) {
+    const realModule = realCompactStubModules.get(specifier)
+    if (!realModule) {
+      throw new Error(`Missing real compact stub module: ${specifier}`)
+    }
+    mock.module(specifier, () => ({ ...realModule }))
+  }
+  // The generic loop above restores the full diskOutput module contract for
+  // downstream tests (goal controller, runAgent routing, BashTool).
   mock.module('../../utils/messages.js', () => ({ ..._realMessagesModule }))
+  mock.module('../../utils/messages/systemFactories.js', () => ({
+    ..._realSystemFactoriesModule,
+  }))
   mock.module('../../utils/slowOperations.js', () => ({
     ..._realSlowOperationsModule,
   }))
@@ -672,6 +745,49 @@ afterAll(async () => {
   mock.module('../../utils/auth.js', () => ({ ..._realAuthModule }))
   mock.module('../../utils/path.js', () => ({ ..._realPathModule }))
   mock.module('../../utils/config.js', () => ({ ..._realConfigModule }))
+  // These compact-only stubs affect the standalone microcompact and
+  // auto-compact tests that run later in the serialized smoke suite.
+  mock.module('../tokenEstimation.js', () => ({ ..._realTokenEstimationModule }))
+  mock.module('../api/claude.js', () => ({ ..._realClaudeApiModule }))
+  mock.module('../analytics/growthbook.js', () => ({ ..._realGrowthBookModule }))
+  mock.module('../../utils/context.js', () => ({ ..._realContextModule }))
+  mock.module('../../utils/errors.js', () => ({ ..._realErrorsModule }))
+  mock.module('../../utils/tokens.js', () => ({ ..._realTokensModule }))
+  // Keep the cleanup load-bearing: these modules are consumed by standalone
+  // auto-compact tests when this file happens to run first in the smoke suite.
+  const [
+    restoredContext,
+    restoredErrors,
+    restoredTokens,
+    restoredTokenEstimation,
+    restoredClaudeApi,
+    restoredGrowthBook,
+  ] = await Promise.all([
+    import('../../utils/context.js'),
+    import('../../utils/errors.js'),
+    import('../../utils/tokens.js'),
+    import('../tokenEstimation.js'),
+    import('../api/claude.js'),
+    import('../analytics/growthbook.js'),
+  ])
+  expect(restoredContext.getContextWindowForModel).toBe(
+    _realContextModule.getContextWindowForModel,
+  )
+  expect(restoredErrors.hasExactErrorMessage).toBe(
+    _realErrorsModule.hasExactErrorMessage,
+  )
+  expect(restoredTokens.tokenCountWithEstimation).toBe(
+    _realTokensModule.tokenCountWithEstimation,
+  )
+  expect(restoredTokenEstimation.roughTokenCountEstimation).toBe(
+    _realTokenEstimationModule.roughTokenCountEstimation,
+  )
+  expect(restoredClaudeApi.getMaxOutputTokensForModel).toBe(
+    _realClaudeApiModule.getMaxOutputTokensForModel,
+  )
+  expect(restoredGrowthBook.getFeatureValue_CACHED_MAY_BE_STALE).toBe(
+    _realGrowthBookModule.getFeatureValue_CACHED_MAY_BE_STALE,
+  )
   // projectInstructions: the stub above replaces the whole module with only
   // getProjectInstructionFilePaths, so every other export becomes undefined.
   // Downstream CLAUDE.md discovery in runAgent.routing.test.ts then crashes in
@@ -679,18 +795,213 @@ afterAll(async () => {
   mock.module('../../utils/projectInstructions.js', () => ({
     ..._realProjectInstructionsModule,
   }))
-  // Clean up the stale /tmp/task symlink left by the mock path.
+  // Clean up only the unique test-owned path returned by the mock above.
   try {
-    const { unlink } = await import('fs/promises')
-    await unlink('/tmp/task').catch(() => {})
-  } catch {}
+    await unlink(compactTestTaskOutputPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error
+    }
+  }
+}
+
+afterAll(async () => {
+  await acquireSharedMutationLock('services/compact/compact.test.ts teardown')
+  try {
+    await captureRealCompactStubModules()
+    await restoreCompactTestMocks()
+  } finally {
+    releaseSharedMutationLock()
+  }
+})
+
+describe('compact media stripping', () => {
+  test('strips top-level images and documents without mutating user messages', async () => {
+    const { stripImagesFromMessages } = await import(
+      `./compact.ts?test=${Date.now()}-${Math.random()}`
+    )
+    const message = {
+      type: 'user',
+      uuid: randomUUID(),
+      timestamp: '2026-10-21T00:00:00.000Z',
+      origin: { kind: 'human' },
+      isMeta: true,
+      message: {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Summarize these attachments.' },
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' },
+          },
+          {
+            type: 'document',
+            source: { type: 'text', media_type: 'text/plain', data: 'document' },
+          },
+        ],
+      },
+    } satisfies Message
+    const original = structuredClone(message)
+
+    expect(stripImagesFromMessages([message])).toEqual([
+      {
+        ...original,
+        message: {
+          ...original.message,
+          content: [
+            { type: 'text', text: 'Summarize these attachments.' },
+            { type: 'text', text: '[image]' },
+            { type: 'text', text: '[document]' },
+          ],
+        },
+      },
+    ])
+    expect(message).toEqual(original)
+    expect(stripImagesFromMessages([])).toEqual([])
+
+    const stringMessage = userMessage('plain text')
+    const textOnlyMessage = {
+      ...message,
+      message: { role: 'user', content: [{ type: 'text', text: 'only text' }] },
+    } satisfies Message
+    const assistant = assistantMessage('assistant text')
+    const unaffected = [stringMessage, textOnlyMessage, assistant]
+    const stripped = stripImagesFromMessages(unaffected)
+    expect(stripped).toEqual(unaffected)
+    for (const [index, unchanged] of unaffected.entries()) {
+      expect(stripped[index]).toBe(unchanged)
+    }
+  })
+
+  test('strips media inside tool results while preserving tool metadata and text', async () => {
+    const { stripImagesFromMessages } = await import(
+      `./compact.ts?test=${Date.now()}-${Math.random()}`
+    )
+    const message = {
+      type: 'user',
+      uuid: randomUUID(),
+      timestamp: '2026-10-21T00:00:00.000Z',
+      sourceToolUseID: 'toolu_media',
+      toolUseResult: { status: 'failed' },
+      message: {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'before the tool result' },
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_media',
+            is_error: true,
+            content: [
+              { type: 'text', text: 'tool text' },
+              {
+                type: 'image',
+                source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' },
+              },
+              {
+                type: 'document',
+                source: { type: 'text', media_type: 'text/plain', data: 'document' },
+              },
+              { type: 'text', text: 'trailing tool text' },
+            ],
+          },
+          { type: 'tool_result', tool_use_id: 'toolu_string', content: 'string result' },
+          { type: 'tool_result', tool_use_id: 'toolu_empty', content: [] },
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_text',
+            content: [{ type: 'text', text: 'text-only result' }],
+          },
+          { type: 'text', text: 'after the tool result' },
+        ],
+      },
+    } satisfies Message
+    const original = structuredClone(message)
+    const stripped = stripImagesFromMessages([message])[0] as typeof message
+
+    expect(stripped).toEqual({
+      ...original,
+      message: {
+        ...original.message,
+        content: [
+          original.message.content[0],
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_media',
+            is_error: true,
+            content: [
+              { type: 'text', text: 'tool text' },
+              { type: 'text', text: '[image]' },
+              { type: 'text', text: '[document]' },
+              { type: 'text', text: 'trailing tool text' },
+            ],
+          },
+          ...original.message.content.slice(2),
+        ],
+      },
+    })
+    expect(message).toEqual(original)
+    for (const index of [0, 2, 3, 4, 5]) {
+      expect(stripped.message.content[index]).toBe(message.message.content[index])
+    }
+
+    const unchanged = {
+      ...message,
+      message: { ...message.message, content: message.message.content.slice(2) },
+    }
+    expect(stripImagesFromMessages([unchanged])[0]).toBe(unchanged)
+  })
 })
 
 describe('compactConversation provider gate', () => {
+  test('attributes cache-sharing timeout aborts to the compact fork', async () => {
+    const originalTrace = process.env.OPENCLAUDE_INTERRUPT_TRACE
+    process.env.OPENCLAUDE_INTERRUPT_TRACE = '1'
+    __resetInterruptionTraceForTests()
+    vi.useFakeTimers()
+    try {
+      const runForkedAgent = mock(() => new Promise(() => {}))
+      const { compactConversation } = await importCompact({ runForkedAgent })
+      const messages = [userMessage('Hello'), assistantMessage('Hi there!')]
+      const compactPromise = compactConversation(
+        messages,
+        toolUseContext(),
+        cacheSafeParams(messages),
+        false,
+      )
+
+      for (let attempt = 0; attempt < 10 && runForkedAgent.mock.calls.length === 0; attempt++) {
+        await Promise.resolve()
+      }
+      expect(runForkedAgent).toHaveBeenCalledTimes(1)
+
+      vi.advanceTimersByTime(120_000)
+      await compactPromise
+
+      expect(
+        __getInterruptionTraceSnapshotForTests().find(
+          entry => entry.event === 'abort.requested',
+        ),
+      ).toMatchObject({
+        source: 'compact_timeout',
+        subsystem: 'compact',
+        controllerRole: 'compact-fork',
+      })
+    } finally {
+      vi.useRealTimers()
+      await __waitForInterruptionTraceFlushForTests()
+      __resetInterruptionTraceForTests()
+      if (originalTrace === undefined) {
+        delete process.env.OPENCLAUDE_INTERRUPT_TRACE
+      } else {
+        process.env.OPENCLAUDE_INTERRUPT_TRACE = originalTrace
+      }
+    }
+  })
+
   test('skips forked-agent cache-sharing for non-Anthropic providers', async () => {
     // Simulate a non-Anthropic provider (e.g. OpenAI) via env vars.
     // The real isAnthropicProvider() reads from process.env and returns false.
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_API_KEY = 'test-openai-key'
     const { compactConversation, runForkedAgent } = await importCompact({})
 
@@ -718,12 +1029,12 @@ describe('compactConversation provider gate', () => {
   })
 
   test('uses forked-agent cache-sharing for GitHub Native Anthropic mode', async () => {
-    // CLAUDE_CODE_USE_GITHUB=1 with a Claude model resolves to the "github"
+    // OPENCLAUDE_USE_GITHUB=1 with a Claude model resolves to the "github"
     // provider, so isAnthropicProvider() is false — but it routes through the
     // native Anthropic client where prompt caching works, and the beta gate
     // already treats it as Anthropic-capable. Compaction must do the same and
     // keep cache-sharing on, instead of taking the cold-cache path.
-    process.env.CLAUDE_CODE_USE_GITHUB = '1'
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
     const { compactConversation, runForkedAgent } = await importCompact({})
 
     const messages = [userMessage('Hello'), assistantMessage('Hi there!')]
@@ -735,6 +1046,78 @@ describe('compactConversation provider gate', () => {
     await compactConversation(messages, ctx, csp, false)
 
     expect(runForkedAgent).toHaveBeenCalled()
+  })
+})
+
+describe('compactConversation abort handling', () => {
+  test('skips SessionStart hooks when the compaction is aborted mid-flight', async () => {
+    const abortController = new AbortController()
+    // Abort inside the summary await: by the time attachments finish and
+    // the hooks point is reached, the signal is already aborted.
+    const runForkedAgent = mock(async () => {
+      abortController.abort()
+      return {
+        messages: [
+          assistantMessage('This is a compact summary of the conversation.'),
+        ],
+        totalUsage: {
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      }
+    })
+    const { compactConversation, processSessionStartHooks } =
+      await importCompact({ runForkedAgent })
+
+    const messages = [userMessage('Hello'), assistantMessage('Hi there!')]
+    // The shared session caches belong to the active turn; an aborted
+    // compaction must leave them intact.
+    const readFileState = new Map([
+      ['x.ts', { content: 'y', timestamp: 1 }],
+    ])
+    const ctx = {
+      ...(toolUseContext() as object),
+      abortController,
+      readFileState,
+    } as never
+    const csp = cacheSafeParams(messages)
+
+    await expect(
+      compactConversation(messages, ctx, csp, false),
+    ).rejects.toThrow()
+    expect(processSessionStartHooks).not.toHaveBeenCalled()
+    expect(readFileState.size).toBe(1)
+  })
+})
+
+describe('createPostCompactFileAttachments', () => {
+  test('restore reads cannot hit the readFileState dedup stub', async () => {
+    const generateFileAttachment = mock(async () => ({}))
+    const { createPostCompactFileAttachments } = await importCompact({
+      generateFileAttachment,
+    })
+
+    const readFileState = {
+      '/tmp/keep.ts': { content: 'export const x = 1', timestamp: 1 },
+    }
+    const liveStore = new Map([['live.ts', { content: 'z', timestamp: 2 }]])
+    const ctx = {
+      ...(toolUseContext() as object),
+      readFileState: liveStore,
+    } as never
+
+    await createPostCompactFileAttachments(readFileState, ctx, 5)
+
+    expect(generateFileAttachment).toHaveBeenCalledTimes(1)
+    const passedCtx = (generateFileAttachment.mock.calls[0] as unknown[])[1] as {
+      readFileState: { size: number }
+    }
+    // A populated live cache would let FileReadTool return a
+    // file_unchanged stub pointing at compacted-away content.
+    expect(passedCtx.readFileState.size).toBe(0)
+    expect(passedCtx.readFileState).not.toBe(liveStore)
   })
 })
 
@@ -829,6 +1212,85 @@ describe('compactConversation compactModel override', () => {
     ]
     expect(streamOptions.model).toBe(resolvedCompactModel)
     expect(streamOptions.maxOutputTokensOverride).toBe(4096)
+  })
+})
+
+
+describe('compactConversation Code Mode projection', () => {
+  test('omits virtual inner REPL messages without breaking the outer tool pair', async () => {
+    const queryModelWithStreaming = mock(async function* () {
+      yield {
+        type: 'assistant' as const,
+        message: {
+          role: 'assistant' as const,
+          content: [{ type: 'text' as const, text: 'Code Mode summary.' }],
+        },
+        uuid: `stream-${Math.random()}`,
+        timestamp: new Date().toISOString(),
+      }
+    })
+    const { compactConversation } = await importCompact({
+      getGlobalConfig: mock(() => ({
+        ..._realConfigModule.getGlobalConfig(),
+        compactModel: 'claude-opus-4-1',
+      })),
+      queryModelWithStreaming,
+      normalizeMessagesForAPI:
+        _realMessagesModule.normalizeMessagesForAPI as (msgs: Message[]) => Message[],
+    })
+
+    const outerUse = assistantToolUseMessage('repl-use-compact')
+    const outerBlock = outerUse.message.content[0] as never as {
+      name: string
+      input: Record<string, unknown>
+    }
+    outerBlock.name = 'REPL'
+    outerBlock.input = { code: 'await Read({file_path:"a.ts"})' }
+    const innerUse = {
+      ...assistantToolUseMessage('inner-use-compact'),
+      isVirtual: true as const,
+    }
+    const innerResult = {
+      ...toolResultMessage('inner-use-compact'),
+      isVirtual: true as const,
+    }
+    ;(innerResult as { message: { content: Array<{ content: string }> } }).message.content[0]!.content =
+      'inner-secret-payload'
+    const outerResult = toolResultMessage('repl-use-compact')
+    ;(outerResult.message.content as Array<{ content: string }>)[0]!.content =
+      'reduced outer result'
+    const messages = [
+      userMessage('compact this'),
+      outerUse,
+      innerUse,
+      innerResult,
+      outerResult,
+    ]
+
+    await compactConversation(messages, toolUseContext(), cacheSafeParams(messages), false)
+
+    expect(queryModelWithStreaming).toHaveBeenCalled()
+    const [{ messages: sentMessages }] = queryModelWithStreaming.mock.calls[0] as unknown as [
+      { messages: Message[] },
+    ]
+    const serialized = JSON.stringify(sentMessages)
+    expect(serialized).toContain('REPL')
+    expect(serialized).toContain('reduced outer result')
+    expect(serialized).not.toContain('inner-secret-payload')
+    expect(serialized).not.toContain('inner-use-compact')
+
+    const outerUseIndex = sentMessages.findIndex(message =>
+      message.type === 'assistant' &&
+      Array.isArray(message.message.content) &&
+      message.message.content.some(block => block.type === 'tool_use' && block.id === 'repl-use-compact'),
+    )
+    const outerResultIndex = sentMessages.findIndex(message =>
+      message.type === 'user' &&
+      Array.isArray(message.message.content) &&
+      message.message.content.some(block => block.type === 'tool_result' && block.tool_use_id === 'repl-use-compact'),
+    )
+    expect(outerUseIndex).toBeGreaterThanOrEqual(0)
+    expect(outerResultIndex).toBeGreaterThan(outerUseIndex)
   })
 })
 

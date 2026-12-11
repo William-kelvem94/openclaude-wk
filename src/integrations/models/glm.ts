@@ -1,4 +1,5 @@
 import { defineModel } from '../define.js'
+import type { ModelDescriptor } from '../descriptors.js'
 
 const glmCapabilities = {
   supportsVision: false,
@@ -14,6 +15,7 @@ function glmModel(
   label: string,
   contextWindow: number,
   maxOutputTokens: number,
+  runtimeMetadataScope?: ModelDescriptor['runtimeMetadataScope'],
 ) {
   return defineModel({
     id,
@@ -25,10 +27,27 @@ function glmModel(
     capabilities: glmCapabilities,
     contextWindow,
     maxOutputTokens,
+    ...(runtimeMetadataScope ? { runtimeMetadataScope } : {}),
   })
 }
 
 export default [
+  defineModel({
+    id: 'glm-5.3-flash',
+    label: 'GLM 5.3 Flash',
+    brandId: 'glm',
+    vendorId: 'zai',
+    classification: ['chat', 'reasoning', 'vision', 'coding'],
+    defaultModel: 'glm-5.3-flash',
+    capabilities: {
+      ...glmCapabilities,
+      supportsVision: true,
+    },
+    contextWindow: 1_000_000,
+    maxOutputTokens: 131_072,
+    runtimeMetadataScope: 'catalog',
+  }),
+  glmModel('glm-5.3', 'GLM 5.3', 1_000_000, 131_072, 'catalog'),
   defineModel({
     id: 'glm-5v-turbo',
     label: 'GLM 5V Turbo',
@@ -43,7 +62,13 @@ export default [
     contextWindow: 202_752,
     maxOutputTokens: 131_072,
   }),
-  glmModel('glm-5.2', 'GLM 5.2', 1_000_000, 131_072),
+  {
+    ...glmModel('glm-5.2', 'GLM 5.2', 1_000_000, 131_072),
+    // OpenGateway serves GLM 5.2 from its live model list as `z-ai/glm-5.2`
+    // (no curated catalog entry), so map the id here to keep descriptor
+    // lookups — e.g. the text-only vision gate — on this model.
+    providerModelMap: { 'gitlawb-opengateway': 'z-ai/glm-5.2' },
+  },
   glmModel('GLM-5.1', 'GLM-5.1', 202_752, 131_072),
   glmModel('GLM-5-Turbo', 'GLM-5-Turbo', 202_752, 131_072),
   glmModel('GLM-5', 'GLM-5', 202_752, 131_072),

@@ -29,8 +29,11 @@ describe('findModelDescriptorForApiName', () => {
   })
 
   test('returns the registered descriptor for a case-insensitive match', () => {
+    // Without a route, case-insensitive names resolve through the first route
+    // catalog that carries them, so any MiMo V2.5 Pro descriptor is correct.
     const descriptor = findModelDescriptorForApiName('MIMO-V2.5-PRO')
-    expect(descriptor?.id).toBe('mimo-v2.5-pro')
+    expect(descriptor?.defaultModel).toBe('mimo-v2.5-pro')
+    expect(descriptor?.capabilities?.supportsVision).toBeFalsy()
   })
 
   test('returns the registered descriptor for a prefix match', () => {
@@ -47,10 +50,10 @@ describe('findModelDescriptorForApiName', () => {
 
   test('uses route-specific catalog mappings before global model ids', () => {
     const descriptor = findModelDescriptorForApiNameWithRoute(
-      'mimo-v2.5',
+      'deepseek-v4-pro',
       'opencode-go',
     )
-    expect(descriptor?.id).toBe('opencode-go-mimo-v2.5')
+    expect(descriptor?.id).toBe('opencode-go-deepseek-v4-pro')
     expect(descriptor?.capabilities?.supportsVision).toBe(false)
   })
 
@@ -63,8 +66,37 @@ describe('findModelDescriptorForApiName', () => {
     expect(descriptor?.capabilities?.supportsVision).toBe(false)
   })
 
+  test('resolves gateway Grok 4.6 names to the shared descriptor', () => {
+    expect(findModelDescriptorForApiName('grok-4.6')?.id).toBe('grok-4.6')
+    expect(findModelDescriptorForApiName('x-ai/grok-4.6')?.id).toBe('grok-4.6')
+    expect(findModelDescriptorForApiName('xai/grok-4.6')?.id).toBe('grok-4.6')
+    expect(findModelDescriptorForApiName('grok-4.5')?.id).toBe('grok-4.5')
+    expect(isVisionSupported('grok-4.6')).toBe(true)
+    expect(isVisionSupported('x-ai/grok-4.6')).toBe(true)
+  })
+
   test('does not resolve catalog aliases without a known route', () => {
     expect(findModelDescriptorForApiName('grok-code-fast-1-0825')).toBeUndefined()
+  })
+
+  test('resolves GLM-5.3-Flash vision metadata only through the direct Z.AI catalog', () => {
+    const descriptor = findModelDescriptorForApiNameWithRoute(
+      'glm-5.3-flash',
+      'zai',
+    )
+    expect(descriptor).toMatchObject({
+      id: 'glm-5.3-flash',
+      runtimeMetadataScope: 'catalog',
+      classification: ['chat', 'reasoning', 'vision', 'coding'],
+      capabilities: { supportsVision: true },
+    })
+    expect(findModelDescriptorForApiName('glm-5.3-flash')).toBeUndefined()
+    expect(
+      findModelDescriptorForApiNameWithRoute('glm-5.3-flash', 'nvidia-nim'),
+    ).toBeUndefined()
+    expect(
+      findModelDescriptorForApiNameWithRoute('glm-5.3-flash', 'openrouter'),
+    ).toBeUndefined()
   })
 
   test('returns undefined for unknown models so callers fail open', () => {
@@ -103,10 +135,44 @@ describe('isVisionSupported', () => {
     expect(isVisionSupported('mimo-v2.5-free')).toBe(false)
   })
 
-  test('returns false for route-specific catalog aliases that collide with global vision models', () => {
+  test('returns false for route-specific non-vision catalog models', () => {
     expect(
-      isVisionSupported('mimo-v2.5', {
+      isVisionSupported('deepseek-v4-pro', {
         baseUrl: 'https://opencode.ai/zen/go/v1',
+      }),
+    ).toBe(false)
+  })
+
+  test('reads current OpenCode Go multimodal models as vision-capable', () => {
+    for (const model of ['minimax-m3', 'qwen3.7-plus', 'kimi-k2.7-code']) {
+      const descriptor = findModelDescriptorForApiNameWithRoute(
+        model,
+        'opencode-go',
+      )
+      expect(descriptor?.capabilities?.supportsVision).toBe(true)
+      expect(
+        isVisionSupported(model, {
+          baseUrl: 'https://opencode.ai/zen/go/v1',
+        }),
+      ).toBe(true)
+    }
+  })
+
+  test('keeps OpenCode Go text-only GLM metadata scoped to that route', () => {
+    expect(
+      isVisionSupported('glm-5.3', {
+        baseUrl: 'https://opencode.ai/zen/go/v1',
+      }),
+    ).toBe(false)
+    // Without a route the catalog-scoped descriptors are skipped, so the
+    // lookup fails open instead of blocking images with the Go-only metadata.
+    expect(isVisionSupported('glm-5.3')).toBe(true)
+  })
+
+  test('returns false for the text-only MiniMax M2.7 model on the MiniMax route', () => {
+    expect(
+      isVisionSupported('MiniMax-M2.7', {
+        baseUrl: 'https://api.minimax.io/anthropic',
       }),
     ).toBe(false)
   })
@@ -117,6 +183,32 @@ describe('isVisionSupported', () => {
 
   test('returns true for Gemini models', () => {
     expect(isVisionSupported('gemini-2.5-pro')).toBe(true)
+  })
+
+  test('scopes GLM-5.3 text-only metadata to the direct Z.AI catalog', () => {
+    expect(
+      isVisionSupported('glm-5.3', {
+        baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+      }),
+    ).toBe(false)
+    expect(
+      isVisionSupported('glm-5.3', {
+        baseUrl: 'https://integrate.api.nvidia.com/v1',
+      }),
+    ).toBe(true)
+    expect(
+      isVisionSupported('glm-5.3', {
+        baseUrl: 'https://proxy.example.test/v1',
+      }),
+    ).toBe(true)
+  })
+
+  test('allows GLM-5.3-Flash images on the direct Z.AI catalog route', () => {
+    expect(
+      isVisionSupported('glm-5.3-flash', {
+        baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+      }),
+    ).toBe(true)
   })
 
   test('falls open for unknown models so custom / non-registered providers keep working', () => {
@@ -162,10 +254,10 @@ describe('checkVisionCapabilityForFile (issue #1421)', () => {
     expect(result.result).toBe(true)
   })
 
-  test('refuses PNG read for a route-specific non-vision catalog model that collides with a global vision model', () => {
+  test('refuses PNG read for a route-specific non-vision catalog model', () => {
     const result = checkVisionCapabilityForFile(
       'C:\\foo\\bar.png',
-      'mimo-v2.5',
+      'deepseek-v4-pro',
       { baseUrl: 'https://opencode.ai/zen/go/v1' },
     )
     expect(result.result).toBe(false)
@@ -177,6 +269,34 @@ describe('checkVisionCapabilityForFile (issue #1421)', () => {
       'my-custom-provider/vision-experimental',
     )
     expect(result.result).toBe(true)
+  })
+
+  test('only blocks GLM-5.3 image reads on the direct Z.AI route', () => {
+    expect(
+      checkVisionCapabilityForFile('x.png', 'glm-5.3', {
+        baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+      }).result,
+    ).toBe(false)
+    expect(
+      checkVisionCapabilityForFile('x.png', 'glm-5.3', {
+        baseUrl: 'https://integrate.api.nvidia.com/v1',
+      }).result,
+    ).toBe(true)
+    expect(
+      checkVisionCapabilityForFile('x.png', 'glm-5.3', {
+        baseUrl: 'https://proxy.example.test/v1',
+      }).result,
+    ).toBe(true)
+  })
+
+  test('allows GLM-5.3-Flash PNG and JPEG reads on the direct Z.AI route', () => {
+    for (const filePath of ['x.png', 'x.jpeg']) {
+      expect(
+        checkVisionCapabilityForFile(filePath, 'glm-5.3-flash', {
+          baseUrl: 'https://api.z.ai/api/coding/paas/v4',
+        }).result,
+      ).toBe(true)
+    }
   })
 
   test('does not gate text-file reads on non-vision models', () => {

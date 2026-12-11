@@ -5,14 +5,25 @@ import { Box, render, Text } from '../../ink.js'
 import {
   getLatestVersion,
   installGlobalPackage,
+  UPDATE_RECOVERY_MESSAGE,
 } from '../../utils/autoUpdater.js'
-import type { ReleaseChannel } from '../../utils/config.js'
+import {
+  getGlobalConfig,
+  type InstallMethod,
+  type ReleaseChannel,
+} from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
 import { detectGlobalPackageManager } from '../../utils/globalPackageManager.js'
 import { installOrUpdateClaudePackage } from '../../utils/localInstaller.js'
-import { installLatest as installLatestNative } from '../../utils/nativeInstaller/index.js'
+import { hasNativeDistribution } from '../../utils/nativeDistribution.js'
+import {
+  installLatest as installLatestNative,
+  removeInstalledSymlink,
+} from '../../utils/nativeInstaller/index.js'
 import type { PackageManager } from '../../utils/nativeInstaller/packageManagers.js'
+import { getPackageManagerUpdateGuidance } from '../../utils/packageManagerUpdateGuidance.js'
+import { shouldRemoveInstalledSymlinkForNpmUpdate } from '../../utils/autoUpdaterRouting.js'
 import { resolveUpdateStrategy } from '../../utils/updateStrategy.js'
 
 const PACKAGE_URL = MACRO.PACKAGE_URL
@@ -35,20 +46,45 @@ type UpdateState =
   | { type: 'up-to-date'; version: string }
   | { type: 'updating'; version: string; via: string }
   | { type: 'success'; version: string; via: string }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; requiresLockRecovery?: boolean }
 
-// Manager-specific upgrade command, mirroring src/cli/update.ts.
-function packageManagerHint(manager: PackageManager): string | null {
-  switch (manager) {
-    case 'homebrew':
-      return 'brew upgrade claude-code'
-    case 'winget':
-      return 'winget upgrade Anthropic.ClaudeCode'
-    case 'apk':
-      return 'apk upgrade claude-code'
-    default:
-      return null
+export function PackageManagerUpdateGuidance({
+  manager,
+}: {
+  manager: PackageManager
+}): React.ReactNode {
+  const guidance = getPackageManagerUpdateGuidance(manager)
+  return (
+    <Box flexDirection="column" gap={1}>
+      <Box>
+        <StatusIcon status="warning" withSpace />
+        <Text color="warning">{guidance.message}</Text>
+      </Box>
+      {guidance.command && (
+        <Box marginLeft={2}>
+          <Text dimColor>To update, run: {guidance.command}</Text>
+        </Box>
+      )}
+    </Box>
+  )
+}
+
+export async function removeStaleNativeLauncherForNpmUpdate(deps: {
+  getConfig?: () => { installMethod?: InstallMethod }
+  hasNativeDistribution?: () => boolean
+  removeInstalledSymlink?: () => Promise<void>
+} = {}): Promise<boolean> {
+  const config = (deps.getConfig ?? getGlobalConfig)()
+  if (
+    shouldRemoveInstalledSymlinkForNpmUpdate(
+      config.installMethod,
+      (deps.hasNativeDistribution ?? hasNativeDistribution)(),
+    )
+  ) {
+    await (deps.removeInstalledSymlink ?? removeInstalledSymlink)()
+    return true
   }
+  return false
 }
 
 function Update({ onDone, force, target }: UpdateProps): React.ReactNode {
@@ -115,6 +151,10 @@ function Update({ onDone, force, target }: UpdateProps): React.ReactNode {
         }
 
         // strategy.action === 'npm' — update the local or global npm install.
+        // Clear stale native launchers before any early success path so the
+        // next `openclaude` resolves to the npm install we are updating.
+        await removeStaleNativeLauncherForNpmUpdate()
+
         const via =
           strategy.method === 'global'
             ? await detectGlobalPackageManager()
@@ -159,11 +199,14 @@ function Update({ onDone, force, target }: UpdateProps): React.ReactNode {
                 'Insufficient permissions for the install. Re-run with the right permissions (e.g. sudo) or fix your install directory ownership.',
             })
             break
+          case 'termination_uncertain':
+            setState({ type: 'error', message: UPDATE_RECOVERY_MESSAGE, requiresLockRecovery: true })
+            break
           case 'in_progress':
             setState({
               type: 'error',
               message:
-                'Another update is already in progress. Try again in a moment.',
+                'Could not acquire the update lock. Wait for any active update to finish; for interrupted updates, see the README update-lock recovery instructions.',
             })
             break
           default:
@@ -223,21 +266,7 @@ function Update({ onDone, force, target }: UpdateProps): React.ReactNode {
       )}
 
       {state.type === 'package-manager' && (
-        <Box flexDirection="column" gap={1}>
-          <Box>
-            <StatusIcon status="warning" withSpace />
-            <Text color="warning">
-              OpenClaude is managed by a package manager ({state.manager}).
-            </Text>
-          </Box>
-          <Box marginLeft={2}>
-            <Text dimColor>
-              {packageManagerHint(state.manager)
-                ? `To update, run: ${packageManagerHint(state.manager)}`
-                : 'Please use your package manager to update.'}
-            </Text>
-          </Box>
-        </Box>
+        <PackageManagerUpdateGuidance manager={state.manager} />
       )}
 
       {state.type === 'no-package-manager' && (
@@ -291,11 +320,11 @@ function Update({ onDone, force, target }: UpdateProps): React.ReactNode {
             <Text color="error">Update failed</Text>
           </Box>
           <Text color="error">{state.message}</Text>
-          <Box marginTop={1}>
+          {!state.requiresLockRecovery && <Box marginTop={1}>
             <Text dimColor>
               You can update manually, e.g. npm install -g {PACKAGE_URL}@latest
             </Text>
-          </Box>
+          </Box>}
         </Box>
       )}
     </Box>
@@ -322,7 +351,7 @@ function terminalDoneMessage(state: UpdateState): {
     case 'no-package-manager':
       return { message: 'No supported package manager found', delay: 3000 }
     case 'error':
-      return { message: 'OpenClaude update failed', delay: 4000 }
+      return { message: state.requiresLockRecovery ? UPDATE_RECOVERY_MESSAGE : 'OpenClaude update failed', delay: 4000 }
     default:
       return { message: '', delay: 0 }
   }

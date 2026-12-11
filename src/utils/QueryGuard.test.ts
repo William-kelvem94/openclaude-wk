@@ -59,6 +59,28 @@ describe('QueryGuard', () => {
     expect(guard.isActive).toBe(false)
   })
 
+  test('updates the next query idle timeout without mutating an active query', () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const guard = new QueryGuard({ idleTimeoutMs: 100 })
+
+    expect(guard.setIdleTimeoutMs(500)).toBe(true)
+    const firstGeneration = guard.tryStart()!
+    expect(guard.setIdleTimeoutMs(1_000)).toBe(false)
+    vi.advanceTimersByTime(499)
+    expect(guard.isActive).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(guard.isActive).toBe(false)
+
+    expect(guard.setIdleTimeoutMs(1_000)).toBe(true)
+    const secondGeneration = guard.tryStart()!
+    expect(secondGeneration).toBeGreaterThan(firstGeneration)
+    vi.advanceTimersByTime(999)
+    expect(guard.isActive).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(guard.isActive).toBe(false)
+  })
+
   test('timeout notifies owner with lifecycle context and timeout reason', () => {
     vi.useFakeTimers()
     vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -242,6 +264,56 @@ describe('QueryGuard', () => {
     expect(guard.isActive).toBe(false)
   })
 
+  test('forward wall-clock jumps do not trigger an immediate timeout', () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const baseline = new Date('2026-08-10T00:00:00.000Z').getTime()
+    let nowMs = baseline
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    const guard = new QueryGuard({
+      idleTimeoutMs: 100,
+      hardMaxQueryMs: 1_000,
+    })
+    const onTimeout = vi.fn()
+    guard.setTimeoutHandler(onTimeout)
+    const generation = guard.tryStart()!
+
+    nowMs = baseline + 60 * 60 * 1_000
+    guard.registerActivity('clock-jump-probe', generation)
+    vi.advanceTimersByTime(99)
+
+    expect(onTimeout).not.toHaveBeenCalled()
+    expect(guard.isActive).toBe(true)
+
+    vi.advanceTimersByTime(1)
+    expect(onTimeout).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'idle', elapsedMs: 100 }),
+    )
+  })
+
+  test('backward wall-clock jumps do not delay the scheduled timeout', () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const baseline = new Date('2026-08-10T00:00:00.000Z').getTime()
+    let nowMs = baseline
+    vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    const guard = new QueryGuard({
+      idleTimeoutMs: 100,
+      hardMaxQueryMs: 1_000,
+    })
+    const onTimeout = vi.fn()
+    guard.setTimeoutHandler(onTimeout)
+    guard.tryStart()
+
+    nowMs = baseline - 60 * 60 * 1_000
+    vi.advanceTimersByTime(100)
+
+    expect(onTimeout).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'idle', elapsedMs: 100 }),
+    )
+    expect(guard.isActive).toBe(false)
+  })
+
   test('active bounded lease is not aborted merely because idle timeout elapses', () => {
     vi.useFakeTimers()
     vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -344,6 +416,71 @@ describe('QueryGuard', () => {
           abortReason: 'hard_max',
         }),
       }),
+    )
+  })
+
+  test('renewing the hard-max window extends the current query by a full window', () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const guard = new QueryGuard({
+      idleTimeoutMs: 400,
+      hardMaxQueryMs: 1_000,
+    })
+    const onTimeout = vi.fn()
+    guard.setTimeoutHandler(onTimeout)
+    const gen = guard.tryStart()!
+
+    vi.advanceTimersByTime(300)
+    guard.registerActivity('api_stream', gen)
+    vi.advanceTimersByTime(300)
+    guard.registerActivity('api_stream', gen)
+    vi.advanceTimersByTime(300)
+    guard.renewHardMaxWindow(gen)
+
+    // Past the original hard-max boundary (1_000 ms after start).
+    for (let elapsed = 0; elapsed < 900; elapsed += 300) {
+      vi.advanceTimersByTime(300)
+      guard.registerActivity('api_stream', gen)
+      expect(guard.isActive).toBe(true)
+    }
+    expect(onTimeout).not.toHaveBeenCalled()
+
+    vi.advanceTimersByTime(100)
+
+    expect(guard.isActive).toBe(false)
+    expect(onTimeout).toHaveBeenCalledWith(
+      expect.objectContaining({
+        generation: gen,
+        reason: 'hard_max',
+        timeoutMs: 1_000,
+        elapsedMs: 1_900,
+      }),
+    )
+  })
+
+  test('stale hard-max window renewal does not extend a newer query', () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const guard = new QueryGuard({
+      idleTimeoutMs: 400,
+      hardMaxQueryMs: 1_000,
+    })
+    const onTimeout = vi.fn()
+    guard.setTimeoutHandler(onTimeout)
+    const staleGen = guard.tryStart()!
+    guard.forceEnd()
+    const gen = guard.tryStart()!
+
+    for (let elapsed = 0; elapsed < 900; elapsed += 300) {
+      vi.advanceTimersByTime(300)
+      guard.registerActivity('api_stream', gen)
+      guard.renewHardMaxWindow(staleGen)
+    }
+    vi.advanceTimersByTime(100)
+
+    expect(guard.isActive).toBe(false)
+    expect(onTimeout).toHaveBeenCalledWith(
+      expect.objectContaining({ generation: gen, reason: 'hard_max' }),
     )
   })
 
@@ -522,6 +659,151 @@ describe('QueryGuard', () => {
     expect(guard.isActive).toBe(true)
 
     guard.forceEnd()
+  })
+
+  describe('beginUserInteraction (human-wait suspension)', () => {
+    test('idle timeout does not fire while suspended', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({ idleTimeoutMs: 100, hardMaxQueryMs: 1_000 })
+      guard.tryStart()
+
+      const resume = guard.beginUserInteraction()
+      // Well past the idle timeout, but the user is still deciding.
+      vi.advanceTimersByTime(100_000)
+      expect(guard.isActive).toBe(true)
+
+      resume()
+      // Idle window restarts fresh from resume.
+      vi.advanceTimersByTime(99)
+      expect(guard.isActive).toBe(true)
+      vi.advanceTimersByTime(1)
+      expect(guard.isActive).toBe(false)
+    })
+
+    test('hard-max deadline is shifted forward by the paused duration', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({
+        idleTimeoutMs: 10_000,
+        hardMaxQueryMs: 1_000,
+      })
+      guard.tryStart()
+
+      vi.advanceTimersByTime(500)
+      const resume = guard.beginUserInteraction()
+      vi.advanceTimersByTime(5_000) // human think-time, excluded from budget
+      resume()
+
+      // 500ms of the 1000ms hard-max was spent before the pause; 500ms remain.
+      vi.advanceTimersByTime(499)
+      expect(guard.isActive).toBe(true)
+      vi.advanceTimersByTime(1)
+      expect(guard.isActive).toBe(false)
+    })
+
+    test('lease deadlines continue while suspended', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({
+        idleTimeoutMs: 10_000,
+        hardMaxQueryMs: 10_000,
+        toolLeaseGraceMs: 1,
+      })
+      const onTimeout = vi.fn()
+      guard.setTimeoutHandler(onTimeout)
+      guard.tryStart()
+      guard.acquireLease({ owner: 'tool', id: 'slow-read', timeoutMs: 100 })
+
+      guard.beginUserInteraction()
+      vi.advanceTimersByTime(100)
+      expect(guard.isActive).toBe(true)
+      vi.advanceTimersByTime(1)
+
+      expect(guard.isActive).toBe(false)
+      expect(onTimeout).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'lease_expired' }),
+      )
+    })
+
+    test('lease hard cap acquired during suspension excludes human wait', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({
+        idleTimeoutMs: 10_000,
+        hardMaxQueryMs: 1_000,
+      })
+      const onTimeout = vi.fn()
+      guard.setTimeoutHandler(onTimeout)
+      guard.tryStart()
+
+      vi.advanceTimersByTime(900)
+      guard.beginUserInteraction()
+      vi.advanceTimersByTime(5_000)
+      guard.acquireLease({ owner: 'tool', id: 'during-prompt' })
+
+      vi.advanceTimersByTime(99)
+      expect(guard.isActive).toBe(true)
+      vi.advanceTimersByTime(1)
+
+      expect(guard.isActive).toBe(false)
+      expect(onTimeout).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'lease_expired' }),
+      )
+    })
+
+    test('reference counts nested interactions', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({ idleTimeoutMs: 100, hardMaxQueryMs: 10_000 })
+      guard.tryStart()
+
+      const resumeA = guard.beginUserInteraction()
+      const resumeB = guard.beginUserInteraction()
+      vi.advanceTimersByTime(1_000)
+      resumeA()
+      // Still suspended by B — watchdog stays frozen.
+      vi.advanceTimersByTime(1_000)
+      expect(guard.isActive).toBe(true)
+
+      resumeB()
+      vi.advanceTimersByTime(100)
+      expect(guard.isActive).toBe(false)
+    })
+
+    test('repeated resume calls are ignored', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({ idleTimeoutMs: 100, hardMaxQueryMs: 10_000 })
+      guard.tryStart()
+
+      const resume = guard.beginUserInteraction()
+      resume()
+      resume() // no-op, must not underflow the suspend counter
+
+      const resume2 = guard.beginUserInteraction()
+      vi.advanceTimersByTime(1_000)
+      expect(guard.isActive).toBe(true)
+      resume2()
+      vi.advanceTimersByTime(100)
+      expect(guard.isActive).toBe(false)
+    })
+
+    test('suspending a stale generation is a no-op', () => {
+      vi.useFakeTimers()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      const guard = new QueryGuard({ idleTimeoutMs: 100, hardMaxQueryMs: 10_000 })
+      const gen1 = guard.tryStart()!
+      guard.forceEnd()
+      guard.tryStart()
+
+      // Resume tied to the old generation must not affect the current query.
+      const staleResume = guard.beginUserInteraction(gen1)
+      staleResume()
+
+      vi.advanceTimersByTime(100)
+      expect(guard.isActive).toBe(false)
+    })
   })
 })
 

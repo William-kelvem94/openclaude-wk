@@ -3,7 +3,12 @@ import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../../../test/sharedMutationLock.js'
-import { extractHits, customProvider, isPrivateHostname } from './custom.js'
+import {
+  extractHits,
+  customProvider,
+  isPrivateHostname,
+  readPositiveEnvNumber,
+} from './custom.js'
 
 async function importFreshCustomProvider() {
   const stamp = `${Date.now()}-${Math.random()}`
@@ -272,7 +277,7 @@ describe('built-in preset request shapes', () => {
 
     let capturedUrl = ''
     let capturedHeaders: Record<string, string> = {}
-    globalThis.fetch = (async (input: any, init: any) => {
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       capturedUrl = typeof input === 'string' ? input : input.toString()
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>
       return new Response(JSON.stringify({ items: [] }), { status: 200 })
@@ -318,7 +323,7 @@ describe('built-in preset request shapes', () => {
     delete process.env.WEB_AUTH_SCHEME
 
     let capturedHeaders: Record<string, string> = {}
-    globalThis.fetch = (async (_input: any, init: any) => {
+    globalThis.fetch = (async (_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>
       return new Response(JSON.stringify({ web: { results: [] } }), { status: 200 })
     }) as typeof fetch
@@ -327,6 +332,55 @@ describe('built-in preset request shapes', () => {
     await customProvider.search({ query: 'q' })
 
     expect(capturedHeaders['X-Subscription-Token']).toBe('brv-test-key')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// WEB_BODY_TEMPLATE — query interpolation
+// ---------------------------------------------------------------------------
+
+describe('WEB_BODY_TEMPLATE', () => {
+  const ENV_KEYS = [
+    'WEB_PROVIDER', 'WEB_KEY', 'WEB_SEARCH_API', 'WEB_URL_TEMPLATE',
+    'WEB_METHOD', 'WEB_BODY_TEMPLATE',
+  ]
+  const savedEnv: Record<string, string | undefined> = {}
+  const originalFetch = globalThis.fetch
+  const originalConsoleWarn = console.warn
+
+  beforeEach(() => {
+    for (const k of ENV_KEYS) {
+      savedEnv[k] = process.env[k]
+      delete process.env[k]
+    }
+    console.warn = () => {}
+  })
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    globalThis.fetch = originalFetch
+    console.warn = originalConsoleWarn
+  })
+
+  test('escapes the query so the POST body stays valid JSON', async () => {
+    process.env.WEB_SEARCH_API = 'https://api.example.com/search'
+    process.env.WEB_METHOD = 'POST'
+    process.env.WEB_BODY_TEMPLATE = '{"input":{"text":"{query}"}}'
+
+    let capturedBody = ''
+    globalThis.fetch = (async (_input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
+      capturedBody = String(init?.body)
+      return new Response(JSON.stringify({ results: [] }), { status: 200 })
+    }) as typeof fetch
+
+    const query = 'say "hi" in C:\\temp\nthen $& and $$'
+    const { customProvider } = await importFreshCustomProvider()
+    await customProvider.search({ query })
+
+    expect(JSON.parse(capturedBody)).toEqual({ input: { text: query } })
   })
 })
 
@@ -418,5 +472,35 @@ describe('isPrivateHostname — IPv6', () => {
 
   test('malformed IPv6 is not classified as private (URL parser rejects it upstream)', () => {
     expect(isPrivateHostname('not:an:ipv6')).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// readPositiveEnvNumber — WEB_CUSTOM_TIMEOUT_SEC / WEB_CUSTOM_MAX_BODY_KB
+// ---------------------------------------------------------------------------
+
+describe('readPositiveEnvNumber', () => {
+  test('parses a valid positive override', () => {
+    expect(readPositiveEnvNumber('45', 120)).toBe(45)
+    expect(readPositiveEnvNumber('0.5', 120)).toBe(0.5)
+  })
+
+  test('falls back for missing / empty / non-numeric input', () => {
+    expect(readPositiveEnvNumber(undefined, 120)).toBe(120)
+    expect(readPositiveEnvNumber('', 120)).toBe(120)
+    expect(readPositiveEnvNumber('fast', 120)).toBe(120)
+  })
+
+  test('falls back for zero and negative values instead of passing them through', () => {
+    // The old `Number(x) || DEFAULT` idiom rescued 0 but let negatives past —
+    // a negative timeout aborts every request and a negative body cap makes the
+    // size guard reject every POST.
+    expect(readPositiveEnvNumber('0', 120)).toBe(120)
+    expect(readPositiveEnvNumber('-1', 120)).toBe(120)
+    expect(readPositiveEnvNumber('-9999', 300)).toBe(300)
+  })
+
+  test('falls back for non-finite values (Infinity)', () => {
+    expect(readPositiveEnvNumber('1e999', 120)).toBe(120)
   })
 })

@@ -3,24 +3,40 @@ import { randomBytes } from 'crypto'
 import ignore from 'ignore'
 import memoize from 'lodash-es/memoize.js'
 import { homedir, tmpdir } from 'os'
-import { join, normalize, posix, sep } from 'path'
-import { hasAutoMemPathOverride, isAutoMemPath } from 'src/memdir/paths.js'
-import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
+import { basename, dirname, join, normalize, parse, posix, sep } from 'path'
+import {
+  getAutoMemPath,
+  hasAutoMemPathOverride,
+  isAutoMemPath,
+} from 'src/memdir/paths.js'
+import {
+  getAgentMemoryRoot,
+  isAgentMemoryPath,
+} from 'src/tools/AgentTool/agentMemory.js'
 import {
   CLAUDE_FOLDER_PERMISSION_PATTERN,
   FILE_EDIT_TOOL_NAME,
   GLOBAL_CLAUDE_FOLDER_PERMISSION_PATTERN,
 } from 'src/tools/FileEditTool/constants.js'
 import type { z } from 'zod/v4'
-import { getOriginalCwd, getSessionId } from '../../bootstrap/state.js'
+import {
+  getOriginalCwd,
+  getProjectRoot,
+  getSessionId,
+} from '../../bootstrap/state.js'
 import { PRODUCT_DISPLAY_NAME } from '../../constants/product.js'
 import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
-import type { AnyObject, Tool, ToolPermissionContext } from '../../Tool.js'
+import type {
+  AnyObject,
+  Tool,
+  ToolPermissionContext,
+  ToolUseContext,
+} from '../../Tool.js'
 import { FILE_READ_TOOL_NAME } from '../../tools/FileReadTool/prompt.js'
 import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { getClaudeConfigHomeDir } from '../envUtils.js'
-import { isFsInaccessible } from '../errors.js'
+import { isENOENT, isFsInaccessible } from '../errors.js'
 import { isMemoryWriteApprovalRequired } from '../governancePolicy.js'
 import {
   getFsImplementation,
@@ -32,11 +48,18 @@ import {
   getDirectoryForPath,
   sanitizePath,
 } from '../path.js'
-import { getPlanSlug, getPlansDirectory } from '../plans.js'
+import {
+  AGENT_PLANS_SUBDIR,
+  getPlanSlug,
+  getPlansDirectory,
+  isCanonicalPlanFileEncoding,
+  isResolvedPathWithinPlansDir,
+} from '../plans.js'
 import { getPlatform } from '../platform.js'
 import { getProjectDir } from '../sessionStorage.js'
 import { SETTING_SOURCES } from '../settings/constants.js'
 import {
+  getInitialSettings,
   getSettingsFilePathForSource,
   getSettingsRootPathForSource,
 } from '../settings/settings.js'
@@ -45,12 +68,14 @@ import { getToolResultsDir } from '../toolResultStorage.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type {
   PermissionDecision,
+  PermissionDenyDecision,
   PermissionResult,
 } from './PermissionResult.js'
 import type { PermissionRule, PermissionRuleSource } from './PermissionRule.js'
 import { createReadRuleSuggestion } from './PermissionUpdate.js'
 import type { PermissionUpdate } from './PermissionUpdateSchema.js'
 import { getRuleByContentsForToolName } from './permissions.js'
+import { isPermissiveSafety } from './safetyLevel.js'
 
 declare const MACRO: { VERSION: string }
 
@@ -113,7 +138,7 @@ export function getClaudeSkillScope(
 
   const bases = [
     {
-      dir: expandPath(join(getOriginalCwd(), '.openclaude', 'skills')),
+      dir: expandPath(join(getProjectRoot(), '.openclaude', 'skills')),
       prefix: '/.openclaude/skills/',
     },
     {
@@ -241,9 +266,9 @@ function isClaudeConfigFilePath(filePath: string): boolean {
   // Check if file is within .openclaude/commands or .openclaude/agents directories
   // using proper path segment validation (not string matching with includes())
   // pathInWorkingPath now handles case-insensitive comparison to prevent bypasses
-  const commandsDir = join(getOriginalCwd(), '.openclaude', 'commands')
-  const agentsDir = join(getOriginalCwd(), '.openclaude', 'agents')
-  const skillsDir = join(getOriginalCwd(), '.openclaude', 'skills')
+  const commandsDir = join(getProjectRoot(), '.openclaude', 'commands')
+  const agentsDir = join(getProjectRoot(), '.openclaude', 'agents')
+  const skillsDir = join(getProjectRoot(), '.openclaude', 'skills')
 
   return (
     pathInWorkingPath(filePath, commandsDir) ||
@@ -252,17 +277,60 @@ function isClaudeConfigFilePath(filePath: string): boolean {
   )
 }
 
-// Check if file is the plan file for the current session
-function isSessionPlanFile(absolutePath: string): boolean {
-  // Check if path is a plan file for this session (main or agent-specific)
-  // Main plan file: {plansDir}/{planSlug}.md
-  // Agent plan file: {plansDir}/{planSlug}-agent-{agentId}.md
-  const expectedPrefix = join(getPlansDirectory(), getPlanSlug())
+// Pure predicate for the two legitimate plan-file shapes getPlanFilePath emits:
+//   Main plan file:  {plansDir}/{planSlug}.md
+//   Agent plan file: {plansDir}/{AGENT_PLANS_SUBDIR}/{planSlug}-agent-{agentId}.md
+// Anchored on those exact delimiters. A bare startsWith on {plansDir}/{slug}
+// also matches any sibling whose name merely begins with the slug
+// ({slug}nova.md, {slug}-other.md, {slug}dir/x.md), which would silently
+// auto-allow reads and un-prompted writes to files that are not this session's
+// plan. Exported for testing.
+export function isPlanFilePath(
+  plansDir: string,
+  planSlug: string,
+  absolutePath: string,
+): boolean {
+  const expectedPrefix = join(plansDir, planSlug)
   // SECURITY: Normalize to prevent path traversal bypasses via .. segments
   const normalizedPath = normalize(absolutePath)
-  return (
-    normalizedPath.startsWith(expectedPrefix) && normalizedPath.endsWith('.md')
-  )
+  if (!normalizedPath.endsWith('.md')) {
+    return false
+  }
+  if (normalizedPath === expectedPrefix + '.md') {
+    return true
+  }
+  // Agent plans live in the dedicated subdirectory that keeps their escaped
+  // filenames from colliding with legacy plans written directly under plansDir.
+  const agentPrefix = join(plansDir, AGENT_PLANS_SUBDIR, `${planSlug}-agent-`)
+  if (!normalizedPath.startsWith(agentPrefix)) {
+    return false
+  }
+  // SECURITY: The remainder must be exactly the canonical encoded agent id that
+  // getPlanFilePath emits, followed by `.md`. Anchoring on the canonical
+  // encoding (isCanonicalPlanFileEncoding) rejects every path the encoder never
+  // produces: the bare prefix and the malformed {slug}-agent-.md; a lookalike
+  // sibling *directory* ({subdir}/{slug}-agent-evil/anything.md, whose raw `/`
+  // is not canonical); and raw-`%` lookalikes such as {slug}-agent-writer@100%.md
+  // (canonical form ...writer@100%25.md) or ...writer@a%2Fb.md (canonical form
+  // ...writer@a%252Fb.md). Any of those would otherwise be auto-allowed for
+  // unprompted read/write even though they are not this session's plan file.
+  const encodedAgentId = normalizedPath.slice(agentPrefix.length, -'.md'.length)
+  return isCanonicalPlanFileEncoding(encodedAgentId)
+}
+
+// Check if file is the plan file for the current session
+function isSessionPlanFile(absolutePath: string): boolean {
+  const plansDir = getPlansDirectory()
+  if (!isPlanFilePath(plansDir, getPlanSlug(), absolutePath)) {
+    return false
+  }
+  // SECURITY: the plan-file carve-out grants unprompted read/write on a lexical
+  // name match, so a symlinked path component (e.g. a symlinked `agents`
+  // subdirectory, or a symlinked plans directory) could redirect the real
+  // target outside the plans directory. Resolve the deepest existing ancestor
+  // of the candidate and require it to stay within the *resolved* plans
+  // directory before honoring the carve-out. Shares the recovery-path helper.
+  return isResolvedPathWithinPlansDir(absolutePath, plansDir)
 }
 
 /**
@@ -270,7 +338,10 @@ function isSessionPlanFile(absolutePath: string): boolean {
  * Path format: {projectDir}/{sessionId}/session-memory/
  */
 export function getSessionMemoryDir(): string {
-  return join(getProjectDir(getCwd()), getSessionId(), 'session-memory') + sep
+  return (
+    join(getProjectDir(getProjectRoot()), getSessionId(), 'session-memory') +
+    sep
+  )
 }
 
 /**
@@ -293,7 +364,7 @@ function isSessionMemoryPath(absolutePath: string): boolean {
  * Path format: ~/.claude/projects/{sanitized-cwd}/...
  */
 function isProjectDirPath(absolutePath: string): boolean {
-  const projectDir = getProjectDir(getCwd())
+  const projectDir = getProjectDir(getProjectRoot())
   // SECURITY: Normalize to prevent path traversal bypasses via .. segments
   const normalizedPath = normalize(absolutePath)
   return (
@@ -352,11 +423,11 @@ function ensureUsableTempDir(
  * resolution, paths like /tmp/claude-{uid}/... wouldn't match /private/tmp/claude-{uid}/...
  */
 // Memoized: called per-tool from permission checks (yoloClassifier, sandbox-adapter)
-// and per-turn from BashTool prompt. Inputs (CLAUDE_CODE_TMPDIR env + platform) are
+// and per-turn from BashTool prompt. Inputs (OPENCLAUDE_TMPDIR env + platform) are
 // fixed at startup, and the realpath of the system tmp dir does not change mid-session.
 export const getClaudeTempDir = memoize(function getClaudeTempDir(): string {
   const baseTmpDir =
-    process.env.CLAUDE_CODE_TMPDIR ||
+    process.env.OPENCLAUDE_TMPDIR ||
     (getPlatform() === 'windows' ? tmpdir() : '/tmp')
 
   // Resolve symlinks in the base temp directory (e.g., /tmp -> /private/tmp on macOS)
@@ -420,7 +491,9 @@ export const getClaudeTempDir = memoize(function getClaudeTempDir(): string {
 export const getBundledSkillsRoot = memoize(
   function getBundledSkillsRoot(): string {
     const nonce = randomBytes(16).toString('hex')
-    return join(getClaudeTempDir(), 'bundled-skills', MACRO.VERSION, nonce)
+    // Source-mode management commands register bundled skills without build macros.
+    const version = typeof MACRO === 'undefined' ? 'development' : MACRO.VERSION
+    return join(getClaudeTempDir(), 'bundled-skills', version, nonce)
   },
 )
 
@@ -483,6 +556,58 @@ function pathsEqualForPermission(a: string, b: string): boolean {
     normalizeCaseForComparison(normalize(b))
 }
 
+function pathsEqualForActivePlan(a: string, b: string): boolean {
+  const normalizedA = normalize(a)
+  const normalizedB = normalize(b)
+  return normalizedA === normalizedB
+}
+
+/**
+ * Whether a path resolves exactly to the active plan file for this execution
+ * context. Unlike isSessionPlanFile(), this deliberately does not accept other
+ * agent plan files or files that merely share the current plan slug prefix.
+ */
+export function isActiveSessionPlanFile(
+  path: string,
+  agentId?: ToolUseContext['agentId'],
+): boolean {
+  try {
+    const activePlanPath = getActiveSessionPlanFilePath(agentId)
+    try {
+      const activePlanStats = getFsImplementation().lstatSync(activePlanPath)
+      if (activePlanStats.isSymbolicLink() || !activePlanStats.isFile()) {
+        return false
+      }
+    } catch (error) {
+      if (!isENOENT(error)) return false
+    }
+
+    const expectedForms = getPathsForPermissionCheck(activePlanPath)
+    const targetForms = getPathsForPermissionCheck(expandPath(path))
+
+    return (
+      targetForms.length > 0 &&
+      targetForms.every(target =>
+        expectedForms.some(expected => pathsEqualForActivePlan(target, expected)),
+      )
+    )
+  } catch {
+    return false
+  }
+}
+
+export function getActiveSessionPlanFilePath(
+  agentId?: ToolUseContext['agentId'],
+): string {
+  // Lazy import keeps the permission/filesystem cycle safe and ensures test
+  // harnesses that temporarily replace the plan provider cannot leave a stale
+  // function captured in this module.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { getPlanFilePath } =
+    require('../plans.js') as typeof import('../plans.js')
+  return getPlanFilePath(agentId)
+}
+
 export function isOpenClaudeCommitMessagePath(absolutePath: string): boolean {
   const expectedPath = join(getOriginalCwd(), '.git', 'OPENCLAUDE_COMMIT_MSG')
   const expectedForms = getPathsForPermissionCheck(expectedPath)
@@ -505,7 +630,10 @@ export function isOpenClaudeCommitMessagePath(absolutePath: string): boolean {
  * - Shell configuration files (to prevent shell startup script manipulation)
  * - UNC paths (to prevent network file access and WebDAV attacks)
  */
-function isDangerousFilePathToAutoEdit(path: string): boolean {
+function isDangerousFilePathToAutoEdit(
+  path: string,
+  { skipConfigFileList = false }: { skipConfigFileList?: boolean } = {},
+): boolean {
   const absolutePath = expandPath(path)
   const pathSegments = absolutePath.split(sep)
   const fileName = pathSegments.at(-1)
@@ -545,7 +673,7 @@ function isDangerousFilePathToAutoEdit(path: string): boolean {
   }
 
   // Check for dangerous configuration files (case-insensitive)
-  if (fileName) {
+  if (!skipConfigFileList && fileName) {
     const normalizedFileName = normalizeCaseForComparison(fileName)
     if (
       (DANGEROUS_FILES as readonly string[]).some(
@@ -722,9 +850,13 @@ export function checkPathSafetyForAutoEdit(
     }
   }
 
-  // Check for dangerous files on all paths
+  // Check for dangerous files on all paths. In permissive safety mode
+  // (OPENCLAUDE_SAFETY_LEVEL=permissive) we skip only the filename list that
+  // can prompt on routine edits like .gitmodules, shell rc files, or .mcp.json.
+  // Directory, UNC, symlink-resolved, and Windows path guards remain active.
+  const skipConfigFileList = isPermissiveSafety()
   for (const pathToCheck of pathsToCheck) {
-    if (isDangerousFilePathToAutoEdit(pathToCheck)) {
+    if (isDangerousFilePathToAutoEdit(pathToCheck, { skipConfigFileList })) {
       return {
         safe: false,
         message: `${PRODUCT_DISPLAY_NAME} requested permissions to edit ${path} which is a sensitive file.`,
@@ -821,7 +953,11 @@ function rootPathForSource(source: PermissionRuleSource): string {
     case 'cliArg':
     case 'command':
     case 'session':
-      return expandPath(getOriginalCwd())
+      // Session-scoped rules bind to the session's project root, not the
+      // current working root: a mid-session /cd (or worktree switch) moves
+      // originalCwd, and rules created before the move must keep resolving
+      // against the directory they were written for.
+      return expandPath(getProjectRoot())
     case 'userSettings':
     case 'policySettings':
     case 'projectSettings':
@@ -1111,10 +1247,14 @@ export function checkReadPermissionForTool(
       message: `${PRODUCT_DISPLAY_NAME} requested permissions to use ${tool.name}, but you haven't granted it yet.`,
     }
   }
-  const path = tool.getPath(input)
+  // Tool inputs may be relative to the session CWD, which can differ from the
+  // process CWD for bridged or scoped sessions. Resolve before gathering
+  // symlink variants so every permission check uses the same session-relative
+  // absolute path.
+  const path = expandPath(tool.getPath(input))
 
   // Get paths to check (includes both original and resolved symlinks).
-  // Computed once here and threaded through checkWritePermissionForTool →
+  // Computed once here and threaded through checkEditPermissionForPath →
   // checkPathSafetyForAutoEdit → pathInAllowedWorkingPath to avoid redundant
   // existsSync/lstatSync/realpathSync syscalls on the same path (previously
   // 6× = 30 syscalls per Read permission check).
@@ -1194,13 +1334,14 @@ export function checkReadPermissionForTool(
     }
   }
 
-  // 5. Edit access implies read access (but only if no read-specific deny/ask rules exist)
-  // We check this after read-specific rules so that explicit read restrictions take precedence
-  const editResult = checkWritePermissionForTool(
-    tool,
+  // 5. Inherit the existing edit policy after checking explicit Read rules.
+  // The working-directory boundary only applies to an actual write.
+  const editResult = checkEditPermissionForPath(
+    path,
     input,
     toolPermissionContext,
     pathsToCheck,
+    false,
   )
   if (editResult.behavior === 'allow') {
     return editResult
@@ -1266,20 +1407,10 @@ export function checkReadPermissionForTool(
   }
 }
 
-/**
- * Permission result for write permission for the specified tool & tool input.
- *
- * @param precomputedPathsToCheck - Optional cached result of
- *   `getPathsForPermissionCheck(tool.getPath(input))`. Callers MUST derive this
- *   from the same `tool` and `input` in the same synchronous frame — `path` is
- *   re-derived internally for error messages and internal-path checks, so a
- *   stale value would silently check deny rules for the wrong path.
- */
 export function checkWritePermissionForTool<Input extends AnyObject>(
   tool: Tool<Input>,
   input: z.infer<Input>,
   toolPermissionContext: ToolPermissionContext,
-  precomputedPathsToCheck?: readonly string[],
 ): PermissionDecision {
   if (typeof tool.getPath !== 'function') {
     return {
@@ -1287,11 +1418,28 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
       message: `${PRODUCT_DISPLAY_NAME} requested permissions to use ${tool.name}, but you haven't granted it yet.`,
     }
   }
-  const path = tool.getPath(input)
+  // Tool inputs may be relative to the session CWD, which can differ from the
+  // process CWD for bridged or scoped sessions. Resolve before gathering
+  // symlink variants so every permission check uses the same session-relative
+  // absolute path.
+  const path = expandPath(tool.getPath(input))
+  return checkEditPermissionForPath(
+    path,
+    input,
+    toolPermissionContext,
+    getPathsForPermissionCheck(path),
+    getInitialSettings().permissions?.blockWritesOutsideWorkingDirectories === true,
+  )
+}
 
+function checkEditPermissionForPath(
+  path: string,
+  input: Record<string, unknown>,
+  toolPermissionContext: ToolPermissionContext,
+  pathsToCheck: readonly string[],
+  enforceWriteBoundary: boolean,
+): PermissionDecision {
   // 1. Check for deny rules - check both the original path and resolved symlink path
-  const pathsToCheck =
-    precomputedPathsToCheck ?? getPathsForPermissionCheck(path)
   for (const pathToCheck of pathsToCheck) {
     const denyRule = matchingRuleForInput(
       pathToCheck,
@@ -1313,14 +1461,28 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
 
   // 1.5. Allow writes to internal editable paths (plan files, scratchpad)
   // This MUST come before isDangerousFilePathToAutoEdit check since .claude is a dangerous directory
-  const absolutePathForEdit = expandPath(path)
   const internalEditResult = checkEditableInternalPath(
-    absolutePathForEdit,
+    path,
     input,
     toolPermissionContext,
+    enforceWriteBoundary,
   )
   if (internalEditResult.behavior !== 'passthrough') {
     return internalEditResult
+  }
+
+  // permissions.blockWritesOutsideWorkingDirectories: hard boundary applied in
+  // every permission mode, including bypassPermissions. Placed after the
+  // internal editable-path carveout (plan files, scratchpad) so those still
+  // work, and before allow-rule checks so no rule can widen the boundary.
+  if (
+    enforceWriteBoundary &&
+    !writePathsInsideWorkingDirectories(
+      pathsToCheck,
+      allWorkingDirectories(toolPermissionContext),
+    )
+  ) {
+    return writeBoundaryDenial(path)
   }
 
   // 1.6. Check for .claude/** allow rules BEFORE safety checks
@@ -1547,6 +1709,129 @@ export function generateSuggestions(
     : []
 }
 
+function writeBoundaryDenial(path: string): PermissionDenyDecision {
+  return {
+    behavior: 'deny',
+    message: `Writing to ${path} is blocked because it is outside the working directories (permissions.blockWritesOutsideWorkingDirectories is enabled).`,
+    decisionReason: {
+      type: 'other',
+      reason: 'permissions.blockWritesOutsideWorkingDirectories is enabled',
+    },
+  }
+}
+
+// Canonical containment for the hard write boundary. pathInWorkingPath
+// lowercases both sides so case-insensitive filesystems cannot be bypassed
+// with mixed-case paths; here that is wrong, because a case-variant target
+// on a case-sensitive filesystem is a different directory. Realpath
+// canonicalizes to the stored casing, so an exact comparison is correct on
+// both. The nearest existing ancestor is resolved so writes to files that
+// do not exist yet still compare correctly.
+function canonicalPathForContainment(path: string): string {
+  // UNC paths are compared lexically: realpathSync on \\server\share can
+  // issue network requests during validation, matching the policy in
+  // getPathsForPermissionCheck.
+  if (path.startsWith('//') || path.startsWith('\\\\')) {
+    return normalize(path)
+  }
+  let current = path
+  const tail: string[] = []
+  while (true) {
+    try {
+      const resolved = getFsImplementation().realpathSync(current)
+      return tail.length > 0 ? join(resolved, ...tail) : resolved
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return current
+      tail.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+
+function writePathsInsideWorkingDirectories(
+  pathsToCheck: readonly string[],
+  workingPaths: Iterable<string>,
+): boolean {
+  const canonicalWorking = [...workingPaths].map(canonicalPathForContainment)
+  return pathsToCheck.every(pathToCheck => {
+    const canonical = canonicalPathForContainment(pathToCheck)
+    return canonicalWorking.some(dir => {
+      // A filesystem root keeps its trailing separator: '/' on POSIX still
+      // contains everything (single volume), but 'C:\' on Windows must not
+      // contain 'D:\' paths, so root compares against the dir itself and
+      // non-root against the separator-bounded form.
+      const prefix = dir === parse(dir).root ? dir : dir + sep
+      return canonical === dir || canonical.startsWith(prefix)
+    })
+  })
+}
+
+// Canonical containment of a candidate inside a specific internal directory,
+// for the internal editable-path carveouts. isScratchpadPath,
+// isAgentMemoryPath, and isAutoMemPath match lexically, so a symlinked
+// component inside the internal dir (agent-memory/redirect -> /outside) would
+// let the write land elsewhere while the prefix check still passes. Require
+// every resolved form of the candidate to stay inside the resolved dir, the
+// same policy isSessionPlanFile applies via isResolvedPathWithinPlansDir.
+// getPathsForPermissionCheck also resolves dangling symlinks and
+// canonicalPathForContainment resolves the deepest existing ancestor, so
+// targets and internal dirs that do not exist yet still compare correctly.
+function isResolvedPathWithinDir(
+  candidatePath: string,
+  dir: string,
+): boolean {
+  const canonicalDir = canonicalPathForContainment(dir)
+  const prefix =
+    canonicalDir === parse(canonicalDir).root
+      ? canonicalDir
+      : canonicalDir + sep
+  return getPathsForPermissionCheck(candidatePath).every(pathToCheck => {
+    const canonical = canonicalPathForContainment(pathToCheck)
+    return canonical === canonicalDir || canonical.startsWith(prefix)
+  })
+}
+
+/**
+ * The hard write boundary for permission paths that return before
+ * tool.checkPermissions runs (the whole-tool ask-rule early return in
+ * permissions.ts). Runs the same steps checkWritePermissionForTool applies:
+ * the internal editable-path carveout first, then the outside-dirs denial.
+ */
+export function checkWriteBoundaryForTool(
+  tool: Tool<AnyObject>,
+  input: { [key: string]: unknown },
+  toolPermissionContext: ToolPermissionContext,
+): PermissionDenyDecision | null {
+  if (
+    !getInitialSettings().permissions?.blockWritesOutsideWorkingDirectories ||
+    typeof tool.getPath !== 'function'
+  ) {
+    return null
+  }
+  const path = expandPath(tool.getPath(input))
+  const internalEditResult = checkEditableInternalPath(
+    path,
+    input,
+    toolPermissionContext,
+  )
+  if (internalEditResult.behavior === 'deny') {
+    return internalEditResult
+  }
+  if (internalEditResult.behavior !== 'passthrough') {
+    return null
+  }
+  if (
+    writePathsInsideWorkingDirectories(
+      getPathsForPermissionCheck(path),
+      allWorkingDirectories(toolPermissionContext),
+    )
+  ) {
+    return null
+  }
+  return writeBoundaryDenial(path)
+}
+
 /**
  * Check if a path is an internal path that can be edited without permission.
  * Returns a PermissionResult - either 'allow' if matched, or 'passthrough' to continue checking.
@@ -1555,11 +1840,12 @@ export function checkEditableInternalPath(
   absolutePath: string,
   input: { [key: string]: unknown },
   toolPermissionContext?: ToolPermissionContext,
+  enforceWriteBoundary =
+    getInitialSettings().permissions?.blockWritesOutsideWorkingDirectories === true,
 ): PermissionResult {
   // SECURITY: Normalize path to prevent traversal bypasses via .. segments
   // This is defense-in-depth; individual helper functions also normalize
   const normalizedPath = normalize(absolutePath)
-
   // Plan files for current session
   if (isSessionPlanFile(normalizedPath)) {
     return {
@@ -1572,8 +1858,13 @@ export function checkEditableInternalPath(
     }
   }
 
-  // Scratchpad directory for current session
-  if (isScratchpadPath(normalizedPath)) {
+  // Scratchpad directory for current session. Resolved containment keeps a
+  // symlink inside the scratchpad dir from redirecting the write elsewhere.
+  if (
+    isScratchpadPath(normalizedPath) &&
+    (!enforceWriteBoundary ||
+      isResolvedPathWithinDir(normalizedPath, getScratchpadDir()))
+  ) {
     return {
       behavior: 'allow',
       updatedInput: input,
@@ -1594,7 +1885,7 @@ export function checkEditableInternalPath(
   // sides handles the macOS /tmp → /private/tmp case where the config dir
   // lives under a symlinked root.
   if (feature('TEMPLATES')) {
-    const jobDir = process.env.CLAUDE_JOB_DIR
+    const jobDir = process.env.OPENCLAUDE_JOB_DIR
     if (jobDir) {
       const jobsRoot = join(getClaudeConfigHomeDir(), 'jobs')
       const jobDirForms = getPathsForPermissionCheck(jobDir).map(normalize)
@@ -1626,8 +1917,17 @@ export function checkEditableInternalPath(
     }
   }
 
-  // Agent memory directory (for self-improving agents)
-  if (isAgentMemoryPath(normalizedPath)) {
+  // Agent memory directory (for self-improving agents). Same resolved
+  // containment as the scratchpad: a symlink inside the memory root must not
+  // redirect the write outside it.
+  const agentMemoryRoot = enforceWriteBoundary
+    ? getAgentMemoryRoot(normalizedPath)
+    : undefined
+  const isEditableAgentMemory = enforceWriteBoundary
+    ? agentMemoryRoot !== undefined &&
+      isResolvedPathWithinDir(normalizedPath, agentMemoryRoot)
+    : isAgentMemoryPath(normalizedPath)
+  if (isEditableAgentMemory) {
     return {
       behavior: 'allow',
       updatedInput: input,
@@ -1639,30 +1939,46 @@ export function checkEditableInternalPath(
   }
 
   // Memdir directory (persistent memory for cross-session learning).
-  // Explicit memory-write approval applies even when the env override points
-  // memory at a caller-designated directory. The silent pre-safety-check
-  // carve-out below exists only for the default/settings-backed path because
-  // it can live under ~/.claude/, which is in DANGEROUS_DIRECTORIES.
-  if (isAutoMemPath(normalizedPath) && isMemoryWriteApprovalRequired()) {
-    return {
-      behavior: 'ask',
-      message: `${PRODUCT_DISPLAY_NAME} wants to save persistent memory. Approve this memory write?`,
-      decisionReason: {
-        type: 'safetyCheck',
-        reason: 'Persistent memory writes require explicit approval',
-        classifierApprovable: false,
-      },
+  // The default/settings-backed path can live outside the workspace.
+  // An environment override still needs a working-directory grant, and
+  // redirects that leave the internal memory directory must stay in scope.
+  if (isAutoMemPath(normalizedPath)) {
+    const isInternalMemoryPath =
+      !hasAutoMemPathOverride() &&
+      (!enforceWriteBoundary ||
+        isResolvedPathWithinDir(normalizedPath, getAutoMemPath()))
+    if (isMemoryWriteApprovalRequired()) {
+      if (
+        enforceWriteBoundary &&
+        !isInternalMemoryPath &&
+        toolPermissionContext &&
+        !writePathsInsideWorkingDirectories(
+          getPathsForPermissionCheck(absolutePath),
+          allWorkingDirectories(toolPermissionContext),
+        )
+      ) {
+        return writeBoundaryDenial(absolutePath)
+      }
+      return {
+        behavior: 'ask',
+        message: `${PRODUCT_DISPLAY_NAME} wants to save persistent memory. Approve this memory write?`,
+        decisionReason: {
+          type: 'safetyCheck',
+          reason: 'Persistent memory writes require explicit approval',
+          classifierApprovable: false,
+        },
+      }
     }
-  }
 
-  if (!hasAutoMemPathOverride() && isAutoMemPath(normalizedPath)) {
-    return {
-      behavior: 'allow',
-      updatedInput: input,
-      decisionReason: {
-        type: 'other',
-        reason: 'auto memory files are allowed for writing',
-      },
+    if (isInternalMemoryPath) {
+      return {
+        behavior: 'allow',
+        updatedInput: input,
+        decisionReason: {
+          type: 'other',
+          reason: 'auto memory files are allowed for writing',
+        },
+      }
     }
   }
 
@@ -1677,6 +1993,19 @@ export function checkEditableInternalPath(
     normalizeCaseForComparison(normalizedPath) ===
     normalizeCaseForComparison(join(getOriginalCwd(), '.openclaude', 'launch.json'))
   ) {
+    // The carve-out intends a file inside the project. When the write
+    // boundary is on, a symlinked launch.json must still resolve inside the
+    // working directories, or the allow becomes an outside-dir write.
+    if (
+      toolPermissionContext &&
+      enforceWriteBoundary &&
+      !writePathsInsideWorkingDirectories(
+        getPathsForPermissionCheck(absolutePath),
+        allWorkingDirectories(toolPermissionContext),
+      )
+    ) {
+      return { behavior: 'passthrough', message: '' }
+    }
     return {
       behavior: 'allow',
       updatedInput: input,
@@ -1695,6 +2024,19 @@ export function checkEditableInternalPath(
       toolPermissionContext?.mode === 'fullAccess') &&
     isOpenClaudeCommitMessagePath(normalizedPath)
   ) {
+    // Same containment guard as launch.json: the commit message file lives
+    // inside the project, so a symlinked target outside the working
+    // directories must not ride this carve-out past the boundary.
+    if (
+      toolPermissionContext &&
+      enforceWriteBoundary &&
+      !writePathsInsideWorkingDirectories(
+        getPathsForPermissionCheck(absolutePath),
+        allWorkingDirectories(toolPermissionContext),
+      )
+    ) {
+      return { behavior: 'passthrough', message: '' }
+    }
     return {
       behavior: 'allow',
       updatedInput: input,

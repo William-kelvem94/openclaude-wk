@@ -1,25 +1,32 @@
 import { saveGlobalConfig, type GlobalConfig } from './config.js'
+import {
+  LEGACY_PROVIDER_SELECTION_FLAGS,
+  PROVIDER_SELECTION_FLAGS,
+} from './providerSelectionFlags.js'
 import { updateSettingsForSource } from './settings/settings.js'
 
 export const STARTUP_PROVIDER_OVERRIDE_ENV_KEYS = [
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
+  ...PROVIDER_SELECTION_FLAGS,
+  // Legacy CLAUDE_CODE_USE_* aliases stay valid during the rename, so clearing
+  // the startup override must drop them too or a restart/re-read replays the
+  // stale provider selection.
+  ...LEGACY_PROVIDER_SELECTION_FLAGS,
   'OPENAI_BASE_URL',
   'OPENAI_API_BASE',
   'OPENAI_MODEL',
   'OPENAI_API_KEYS',
   'OPENAI_API_KEY',
+  'LLMTR_API_KEY',
+  'CMD_API_KEY',
+  'COMMANDCODE_API_KEY',
+  'COMMAND_CODE_API_KEY',
   'OPENAI_ORG',
   'OPENAI_PROJECT',
   'OPENAI_ORGANIZATION',
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_MODEL',
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
   'ANTHROPIC_CUSTOM_HEADERS',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
@@ -27,6 +34,10 @@ export const STARTUP_PROVIDER_OVERRIDE_ENV_KEYS = [
   'GEMINI_MODEL',
   'GEMINI_ACCESS_TOKEN',
   'GEMINI_AUTH_MODE',
+  'GEMINI_VERTEX_AUTH_MODE',
+  'GEMINI_VERTEX_MODEL',
+  'GEMINI_VERTEX_PROJECT',
+  'GEMINI_VERTEX_LOCATION',
   'MISTRAL_BASE_URL',
   'MISTRAL_MODEL',
   'MISTRAL_API_KEY',
@@ -40,6 +51,7 @@ export const STARTUP_PROVIDER_OVERRIDE_ENV_KEYS = [
   'NVIDIA_API_KEY',
   'NVIDIA_NIM',
   'VENICE_API_KEY',
+  'LONGCAT_API_KEY',
 ] as const
 
 type GlobalConfigWithEnv = {

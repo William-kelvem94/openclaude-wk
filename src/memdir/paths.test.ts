@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, expect, test, mock } from 'bun:test'
-import { setAllowedSettingSources } from '../bootstrap/state.js'
+import {
+  getIsInteractive,
+  setAllowedSettingSources,
+  setIsInteractive,
+} from '../bootstrap/state.js'
 import { SETTING_SOURCES } from '../utils/settings/constants.js'
 import { isAutoMemoryEnabled } from './paths.ts'
 
@@ -15,6 +19,7 @@ const realSettings = (await import(
 // opt-out can't be silently re-enabled by a narrower scope flipping the key.
 
 let _originalEnv: Record<string, string | undefined> = {}
+let _originalInteractive = false
 
 type SourceFixture = { source: string; settings: Record<string, unknown> }
 let _sources: SourceFixture[] = []
@@ -30,17 +35,21 @@ function mockSources(sources: SourceFixture[]): void {
 
 beforeEach(() => {
   _originalEnv = {
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY,
-    CLAUDE_CODE_SIMPLE: process.env.CLAUDE_CODE_SIMPLE,
-    CLAUDE_CODE_REMOTE: process.env.CLAUDE_CODE_REMOTE,
-    CLAUDE_CODE_REMOTE_MEMORY_DIR: process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR,
+    OPENCLAUDE_DISABLE_AUTO_MEMORY: process.env.OPENCLAUDE_DISABLE_AUTO_MEMORY,
+    OPENCLAUDE_SIMPLE: process.env.OPENCLAUDE_SIMPLE,
+    OPENCLAUDE_REMOTE: process.env.OPENCLAUDE_REMOTE,
+    OPENCLAUDE_REMOTE_MEMORY_DIR: process.env.OPENCLAUDE_REMOTE_MEMORY_DIR,
   }
-  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY
-  delete process.env.CLAUDE_CODE_SIMPLE
-  delete process.env.CLAUDE_CODE_REMOTE
-  delete process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR
+  delete process.env.OPENCLAUDE_DISABLE_AUTO_MEMORY
+  delete process.env.OPENCLAUDE_SIMPLE
+  delete process.env.OPENCLAUDE_REMOTE
+  delete process.env.OPENCLAUDE_REMOTE_MEMORY_DIR
 
   _sources = []
+  // Auto-memory defaults off for non-interactive (-p) sessions; these tests
+  // exercise the interactive default unless a test overrides this.
+  _originalInteractive = getIsInteractive()
+  setIsInteractive(true)
   // Enable every source so getEnabledSettingSources() returns the full set in
   // priority order; the fixtures decide which of them carry a value.
   setAllowedSettingSources([...SETTING_SOURCES])
@@ -61,6 +70,7 @@ afterEach(() => {
       process.env[k] = v
     }
   }
+  setIsInteractive(_originalInteractive)
   setAllowedSettingSources([...SETTING_SOURCES])
   // mock.restore() undoes spies but NOT mock.module() registrations, which
   // otherwise leak into later test files in the same (serial) run. Re-register
@@ -71,6 +81,20 @@ afterEach(() => {
 
 test('defaults to enabled when no source sets the key and no env override', () => {
   mockSources([{ source: 'userSettings', settings: {} }])
+  expect(isAutoMemoryEnabled()).toBe(true)
+})
+
+test('defaults to disabled in non-interactive (-p) sessions', () => {
+  setIsInteractive(false)
+  mockSources([{ source: 'userSettings', settings: {} }])
+  expect(isAutoMemoryEnabled()).toBe(false)
+})
+
+test('an explicit settings opt-in overrides the non-interactive default', () => {
+  setIsInteractive(false)
+  mockSources([
+    { source: 'userSettings', settings: { memory: { autoWrite: true } } },
+  ])
   expect(isAutoMemoryEnabled()).toBe(true)
 })
 
@@ -119,7 +143,7 @@ test('a parent autoMemoryEnabled: false is not re-enabled by a narrower memory.a
 })
 
 test('env var still overrides settings', () => {
-  process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1'
+  process.env.OPENCLAUDE_DISABLE_AUTO_MEMORY = '1'
   mockSources([
     { source: 'projectSettings', settings: { memory: { autoWrite: true } } },
   ])

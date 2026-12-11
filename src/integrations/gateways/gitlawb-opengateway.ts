@@ -1,12 +1,77 @@
 import { defineGateway } from '../define.js'
-import { ZAI_GLM_OPENAI_SHIM } from '../transport/zaiGlmShim.js'
+import type { ModelCatalogEntry } from '../descriptors.js'
+import {
+  firstPositiveNumber,
+  getTrimmedString,
+  isFreeModel,
+  isKnownNonCodingModelId,
+  isRecord,
+} from '../modelMapping.js'
+
+/**
+ * Normalizes OpenGateway model IDs by removing the `xiaomi/` prefix when the
+ * remainder starts with `mimo` (the gateway exposes some Xiaomi models both
+ * with and without the vendor prefix; we keep the shorter form for the catalog).
+ */
+function normalizeOpenGatewayModelId(id: string): string {
+  return id.replace(/^xiaomi\/(?=mimo(?:-|$))/i, '')
+}
+
+/**
+ * Map OpenGateway's public GET /v1/models payload into a catalog entry.
+ * The gateway already curates what it exposes, so every non-empty id is kept
+ * except retired routes (`?status=all` adds them with `status: "retired"`)
+ * and clearly non-coding names if they ever appear.
+ */
+export function mapOpenGatewayModel(raw: unknown): ModelCatalogEntry | null {
+  if (!isRecord(raw)) {
+    return null
+  }
+
+  if (getTrimmedString(raw, 'status')?.toLowerCase() === 'retired') {
+    return null
+  }
+
+  const rawId = getTrimmedString(raw, 'id')
+  if (!rawId || isKnownNonCodingModelId(rawId)) {
+    return null
+  }
+  const id = normalizeOpenGatewayModelId(rawId)
+
+  const name =
+    getTrimmedString(raw, 'name') ||
+    getTrimmedString(raw, 'display_name') ||
+    getTrimmedString(raw, 'title')
+  const free = isFreeModel(id, raw)
+  let label = name || id
+  if (free && !label.toLowerCase().includes('free')) {
+    label = `${label} (free)`
+  }
+
+  const contextWindow = firstPositiveNumber(
+    raw.context_window,
+    raw.contextWindow,
+    raw.context_length,
+    raw.max_context_length,
+  )
+
+  return {
+    id,
+    apiName: id,
+    label,
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(free ? { notes: 'Free' } : {}),
+  }
+}
 
 export default defineGateway({
   id: 'gitlawb-opengateway',
-  label: 'Gitlawb Opengateway',
+  label: 'Twigpine OpenGateway',
   category: 'aggregating',
-  defaultBaseUrl: 'https://opengateway.gitlawb.com/v1',
-  defaultModel: 'mimo-v2.5-pro',
+  defaultBaseUrl: 'https://api.twigpine.com/v1',
+  // Smart routing may select an eligible free model for a key with no credits.
+  // Free-usage quotas and rate limits still apply.
+  defaultModel: 'auto',
   supportsModelRouting: true,
   vendorId: 'openai',
   setup: {
@@ -21,10 +86,12 @@ export default defineGateway({
     // fallbacks because existing openclaude configs may already hold generic credentials there.
     credentialEnvVars: ['OPENGATEWAY_API_KEY', 'OPENAI_API_KEYS', 'OPENAI_API_KEY'],
     missingCredentialMessage:
-      'OPENGATEWAY_API_KEY is required to use Gitlawb Opengateway.\n' +
-      'Mint a free API key at https://gitlawb.com/opengateway/keys and set it as OPENGATEWAY_API_KEY (or OPENAI_API_KEYS / OPENAI_API_KEY when OPENAI_BASE_URL points at opengateway).',
+      'OPENGATEWAY_API_KEY is required to use Twigpine OpenGateway.\n' +
+      'Mint an API key at https://twigpine.com/console/gateway/keys and set it as OPENGATEWAY_API_KEY (or OPENAI_API_KEYS / OPENAI_API_KEY when OPENAI_BASE_URL points at the gateway).',
     routing: {
-      matchBaseUrlHosts: ['opengateway.gitlawb.com', 'opengateway.fly.dev'],
+      // api.twigpine.com is the public address; the legacy hosts still serve
+      // older clients and saved profiles.
+      matchBaseUrlHosts: ['api.twigpine.com', 'opengateway.gitlawb.com', 'opengateway.fly.dev'],
     },
   },
   transportConfig: {
@@ -47,98 +114,73 @@ export default defineGateway({
   },
   preset: {
     id: 'gitlawb-opengateway',
-    description: 'Gitlawb Opengateway - (API key required, signup at https://gitlawb.com/opengateway/keys)',
+    description: 'Twigpine OpenGateway - (API key required, signup at https://twigpine.com/console/gateway/keys)',
     apiKeyEnvVars: ['OPENGATEWAY_API_KEY'],
-    label: 'Gitlawb Opengateway',
-    name: 'Gitlawb Opengateway',
+    label: 'Twigpine OpenGateway',
+    name: 'Twigpine OpenGateway',
+    badge: {
+      text: 'Recommended',
+      color: 'success',
+    },
     vendorId: 'openai',
     modelEnvVars: ['OPENAI_MODEL'],
     baseUrlEnvVars: ['OPENGATEWAY_BASE_URL', 'OPENAI_BASE_URL'],
-    fallbackBaseUrl: 'https://opengateway.gitlawb.com/v1',
-    fallbackModel: 'mimo-v2.5-pro',
-    badge: { text: 'Recommended', color: 'success' },
+    fallbackBaseUrl: 'https://api.twigpine.com/v1',
+    fallbackModel: 'auto',
   },
   catalog: {
-    source: 'static',
+    // The live GET /v1/models list (active models only) is the source of
+    // truth for the picker; the gateway retires routes server-side, so no
+    // curated copy of its catalog is kept here. The few entries below are
+    // the offline floor: they are what the picker shows when discovery has
+    // never succeeded, and they name routes the live list also carries, so
+    // the matching live rows dedupe against them by apiName and every other
+    // live route is appended. `hybrid` is the source that allows a floor
+    // (`dynamic` may not declare models); keep it to models the gateway is
+    // not about to retire.
+    source: 'hybrid',
+    discovery: {
+      kind: 'openai-compatible',
+      // Public model list works without a key (chat still requires auth).
+      requiresAuth: false,
+      mapModel: mapOpenGatewayModel,
+    },
+    // The gateway adds and retires routes within a day, and its list is
+    // public and small, so cache it for an hour: a new launch picks up
+    // lineup changes the same hour instead of the next day.
+    discoveryCacheTtl: '1h',
+    discoveryRefreshMode: 'startup',
+    allowManualRefresh: true,
     models: [
       // Virtual model: the gateway's smart router picks the cheapest model
       // expected to handle the request and escalates on upstream failure
       // (see opengateway/src/routing/). Billed at the serving model's rate;
       // the x-gateway-served-model response header names who answered.
+      // The gateway lists `auto` with `context_window: null`, so pin a window
+      // here: 200k sits under the smallest model the router can pick
+      // (204,800), and the gateway skips models a request does not fit.
       {
         id: 'opengateway-auto',
         apiName: 'auto',
-        label: 'Auto — Smart Routing (via Opengateway)',
+        label: 'Auto — Smart Routing (via OpenGateway)',
+        contextWindow: 200_000,
         notes: 'Gateway picks the cheapest capable model and escalates on failure',
       },
+      // The gateway accepts bare MiMo ids and lists them as `xiaomi/mimo-*`;
+      // mapOpenGatewayModel strips the prefix so the live rows dedupe here.
+      // No shared mimo-v2.6 model descriptor exists yet, so the context
+      // window the gateway advertises is pinned on the entry.
       {
-        id: 'opengateway-mimo-v2.5-pro',
-        apiName: 'mimo-v2.5-pro',
-        label: 'MiMo V2.5 Pro (via Opengateway)',
-        modelDescriptorId: 'mimo-v2.5-pro',
+        id: 'opengateway-mimo-v2.6-pro',
+        apiName: 'mimo-v2.6-pro',
+        label: 'MiMo V2.6 Pro (via OpenGateway)',
+        contextWindow: 262_144,
       },
       {
-        id: 'opengateway-mimo-v2.5',
-        apiName: 'mimo-v2.5',
-        label: 'MiMo V2.5 (via Opengateway)',
-        modelDescriptorId: 'mimo-v2.5',
-      },
-      {
-        id: 'opengateway-mimo-v2-flash',
-        apiName: 'mimo-v2-flash',
-        label: 'MiMo V2 Flash (via Opengateway)',
-        modelDescriptorId: 'mimo-v2-flash',
-      },
-      // Non-Xiaomi models reachable through the same gateway endpoint. The
-      // gateway routes by model name (see opengateway/src/providers.ts), so
-      // the gateway URL stays unchanged; only the apiName the client sends
-      // determines the upstream.
-      {
-        id: 'opengateway-gemini-3.1-flash-lite',
-        apiName: 'google/gemini-3.1-flash-lite',
-        label: 'Gemini 3.1 Flash Lite (via Opengateway)',
-        modelDescriptorId: 'gemini-3.1-flash-lite',
-      },
-      {
-        id: 'opengateway-minimax-m3',
-        apiName: 'minimax/minimax-m3',
-        label: 'MiniMax M3 (via Opengateway)',
-        modelDescriptorId: 'minimax-m3',
-      },
-      {
-        id: 'opengateway-qwen3.7-max',
-        apiName: 'qwen/qwen3.7-max',
-        label: 'Qwen 3.7 Max (via Opengateway)',
-        modelDescriptorId: 'qwen3.7-max',
-      },
-      {
-        id: 'opengateway-glm-5.2',
-        apiName: 'z-ai/glm-5.2',
-        label: 'GLM 5.2 (via Opengateway)',
-        modelDescriptorId: 'glm-5.2',
-        transportOverrides: {
-          openaiShim: {
-            ...ZAI_GLM_OPENAI_SHIM,
-            maxTokensField: 'max_completion_tokens',
-            removeBodyFields: ['store', 'stream_options'],
-          },
-        },
-      },
-      // OpenRouter :free endpoint — bills $0 and bypasses the gateway credit
-      // gate, so it works even with an empty credit balance.
-      {
-        id: 'opengateway-nemotron-3-ultra-free',
-        apiName: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-        label: 'Nemotron 3 Ultra Free (via Opengateway)',
-        modelDescriptorId: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-        notes: 'Free',
-      },
-      {
-        id: 'opengateway-tencent-hy3',
-        apiName: 'tencent/hy3',
-        label: 'Tencent HY3 Free (via Opengateway)',
-        modelDescriptorId: 'tencent/hy3',
-        notes: 'Free',
+        id: 'opengateway-mimo-v2.6-flash',
+        apiName: 'mimo-v2.6-flash',
+        label: 'MiMo V2.6 Flash (via OpenGateway)',
+        contextWindow: 262_144,
       },
     ],
   },

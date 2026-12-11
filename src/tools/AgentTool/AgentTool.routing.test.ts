@@ -12,6 +12,12 @@ import {
   resetSettingsCache,
 } from '../../utils/settings/settingsCache.js'
 import type { SettingsJson } from '../../utils/settings/types.js'
+import {
+  getReplModeConversationOverride,
+  isReplModeEligibleForSession,
+  setReplModeEnabledForSession,
+  setReplModeForConversation,
+} from '../REPLTool/constants.js'
 import type { AgentDefinition } from './loadAgentsDir.js'
 
 type PromptsModule = typeof import('../../constants/prompts.js')
@@ -77,7 +83,6 @@ test('normal subagent prompt metadata uses routed effective model', async () => 
     {
       description: 'Inspect implementation',
       prompt: 'Find the bug',
-      subagent_type: 'general-purpose',
     },
     createToolUseContext('parent-model', [createAgentDefinition()]),
     mock(async () => ({ behavior: 'allow' })) as never,
@@ -90,7 +95,263 @@ test('normal subagent prompt metadata uses routed effective model', async () => 
   )
 })
 
-async function importAgentToolWithRoutingMocks(): Promise<{
+test('plan-mode one-shot agents cannot be forced into background execution', async () => {
+  const { AgentTool } = await importAgentToolWithRoutingMocks()
+  const exploreAgent = {
+    ...createAgentDefinition(),
+    agentType: 'Explore',
+    background: true,
+  }
+
+  const result = await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+      subagent_type: 'Explore',
+    },
+    createToolUseContext('parent-model', [exploreAgent], 'plan'),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { requestId: 'req-plan' } as never,
+  )
+
+  expect(result.data.status).toBe('completed')
+})
+
+test('agent invocation entering plan mode during MCP wait stays synchronous', async () => {
+  const { AgentTool } = await importAgentToolWithRoutingMocks()
+  const agent = {
+    ...createAgentDefinition(),
+    background: true,
+    requiredMcpServers: ['demo'],
+  }
+
+  const result = await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+    },
+    createToolUseContext('parent-model', [agent], 'default', 'plan'),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { requestId: 'req-plan-transition' } as never,
+  )
+
+  expect(result.data.status).toBe('completed')
+})
+
+test('agent invocation leaving plan mode during MCP wait stays synchronous', async () => {
+  const { AgentTool } = await importAgentToolWithRoutingMocks()
+  const exploreAgent = {
+    ...createAgentDefinition(),
+    agentType: 'Explore',
+    background: true,
+    requiredMcpServers: ['demo'],
+  }
+
+  const result = await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+      subagent_type: 'Explore',
+    },
+    createToolUseContext('parent-model', [exploreAgent], 'plan', 'default'),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { requestId: 'req-plan-exit-transition' } as never,
+  )
+
+  expect(result.data.status).toBe('completed')
+})
+
+
+test('REPL inner execution rejects agents that require background execution', async () => {
+  const { AgentTool, getRunAgentParams } = await importAgentToolWithRoutingMocks()
+  const backgroundAgent = {
+    ...createAgentDefinition(),
+    background: true,
+  }
+
+  await expect(AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+    },
+    createToolUseContext('parent-model', [backgroundAgent], 'default', undefined, true),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { requestId: 'req-repl-inner' } as never,
+  )).rejects.toThrow('requires background execution')
+
+  expect(getRunAgentParams()).toBeUndefined()
+})
+
+test('REPL inner execution keeps ordinary agents synchronous', async () => {
+  const { AgentTool, getRunAgentParams } = await importAgentToolWithRoutingMocks()
+
+  const result = await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+    },
+    createToolUseContext('parent-model', [createAgentDefinition()], 'default', undefined, true),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { requestId: 'req-repl-sync' } as never,
+  )
+
+  expect(result.data.status).toBe('completed')
+  expect(getRunAgentParams()).toBeDefined()
+})
+
+test('a background agent in Code Mode receives the direct worker inventory', async () => {
+  const { AgentTool, getRunAgentParams } = await importAgentToolWithRoutingMocks()
+  const priorEligibility = isReplModeEligibleForSession()
+  const priorOverride = getReplModeConversationOverride()
+  setReplModeEnabledForSession(true)
+  try {
+    const result = await AgentTool.call(
+      {
+        description: 'Inspect implementation',
+        prompt: 'Find the relevant source',
+        subagent_type: 'general-purpose',
+        run_in_background: true,
+      },
+      createToolUseContext('parent-model', [createAgentDefinition()], 'dontAsk'),
+      mock(async () => ({ behavior: 'allow' })) as never,
+      { requestId: 'req-background' } as never,
+    )
+    expect(result.data.status).toBe('async_launched')
+    const names = getRunAgentParams()?.availableTools.map(tool => tool.name)
+    expect(names).toContain('Read')
+    expect(names).not.toContain('REPL')
+  } finally {
+    setReplModeEnabledForSession(priorEligibility)
+    setReplModeForConversation(priorOverride)
+  }
+})
+
+test('a synchronous Code Mode worker without REPL keeps its allowed direct tool', async () => {
+  const { AgentTool, getRunAgentParams } = await importAgentToolWithRoutingMocks()
+  const { resolveAgentTools } = await import('./agentToolUtils.js')
+  const priorEligibility = isReplModeEligibleForSession()
+  const priorOverride = getReplModeConversationOverride()
+  setReplModeEnabledForSession(true)
+  try {
+    const agent = { ...createAgentDefinition(), tools: ['Read'] }
+    const result = await AgentTool.call(
+      {
+        description: 'Inspect implementation',
+        prompt: 'Find the relevant source',
+        subagent_type: 'general-purpose',
+      },
+      createToolUseContext('parent-model', [agent]),
+      mock(async () => ({ behavior: 'allow' })) as never,
+      { requestId: 'req-restricted-sync' } as never,
+    )
+    expect(result.data.status).toBe('completed')
+    const params = getRunAgentParams()
+    expect(params).toBeDefined()
+    if (!params) throw new Error('Expected worker invocation')
+    expect(
+      resolveAgentTools(agent, params.availableTools).resolvedTools.map(tool => tool.name),
+    ).toEqual(['Read'])
+  } finally {
+    setReplModeEnabledForSession(priorEligibility)
+    setReplModeForConversation(priorOverride)
+  }
+})
+
+test('sync agents forward long-running tool progress to the parent tool call', async () => {
+  const mcpProgress = {
+    type: 'progress' as const,
+    uuid: 'progress-1',
+    timestamp: new Date().toISOString(),
+    toolUseID: 'toolu_child_mcp',
+    parentToolUseID: 'toolu_agent',
+    data: {
+      type: 'mcp_progress',
+      status: 'progress',
+      serverName: 'demo',
+      toolName: 'slow-tool',
+    },
+  }
+  const taskOutputProgress = {
+    type: 'progress' as const,
+    uuid: 'progress-2',
+    timestamp: new Date().toISOString(),
+    toolUseID: 'toolu_child_task_output',
+    parentToolUseID: 'toolu_agent',
+    data: {
+      type: 'waiting_for_task',
+      taskDescription: 'long-running task',
+      taskType: 'local_bash',
+    },
+  }
+  const { AgentTool } = await importAgentToolWithRoutingMocks([
+    mcpProgress,
+    taskOutputProgress,
+  ])
+  const onProgress = mock(() => {})
+
+  await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+    },
+    createToolUseContext('parent-model', [createAgentDefinition()]),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { message: { id: 'parent-message' } } as never,
+    onProgress as never,
+  )
+
+  expect(onProgress).toHaveBeenCalledWith({
+    toolUseID: 'toolu_child_mcp',
+    data: mcpProgress.data,
+  })
+  expect(onProgress).toHaveBeenCalledWith({
+    toolUseID: 'toolu_child_task_output',
+    data: taskOutputProgress.data,
+  })
+})
+
+test('a throwing parent progress consumer does not change the subagent outcome', async () => {
+  const mcpProgress = {
+    type: 'progress' as const,
+    uuid: 'progress-throw-1',
+    timestamp: new Date().toISOString(),
+    toolUseID: 'toolu_child_mcp',
+    parentToolUseID: 'toolu_agent',
+    data: {
+      type: 'mcp_progress',
+      status: 'progress',
+      serverName: 'demo',
+      toolName: 'slow-tool',
+    },
+  }
+  const { AgentTool } = await importAgentToolWithRoutingMocks([mcpProgress])
+  const onProgress = mock(({ data }: { data: { type: string } }) => {
+    if (data.type === 'mcp_progress' || data.type === 'waiting_for_task') {
+      throw new Error('progress consumer failure')
+    }
+  })
+
+  const result = await AgentTool.call(
+    {
+      description: 'Inspect implementation',
+      prompt: 'Find the bug',
+    },
+    createToolUseContext('parent-model', [createAgentDefinition()]),
+    mock(async () => ({ behavior: 'allow' })) as never,
+    { message: { id: 'parent-message' } } as never,
+    onProgress as never,
+  )
+
+  expect(onProgress).toHaveBeenCalledWith({
+    toolUseID: 'toolu_child_mcp',
+    data: mcpProgress.data,
+  })
+  expect(result.data.status).toBe('completed')
+})
+
+async function importAgentToolWithRoutingMocks(
+  messages?: Array<Record<string, unknown>>,
+): Promise<{
   AgentTool: AgentToolModule['AgentTool']
   promptModels: string[]
   getRunAgentParams: () => Parameters<RunAgentModule['runAgent']>[0] | undefined
@@ -121,6 +382,9 @@ async function importAgentToolWithRoutingMocks(): Promise<{
       params: Parameters<RunAgentModule['runAgent']>[0],
     ) {
       runAgentParams = params
+      for (const message of messages ?? []) {
+        yield message as never
+      }
       yield {
         type: 'assistant',
         uuid: 'assistant-1',
@@ -159,21 +423,27 @@ function createAgentDefinition(): AgentDefinition {
 function createToolUseContext(
   mainLoopModel: string,
   activeAgents: AgentDefinition[],
+  mode = 'default',
+  modeAfterMcpWait?: string,
+  replInnerExecution = false,
 ): ToolUseContext {
   const appState = {
     toolPermissionContext: {
-      mode: 'default',
+      mode,
       additionalWorkingDirectories: new Map<string, string>(),
       alwaysAllowRules: {},
       alwaysDenyRules: {},
       alwaysAskRules: {},
     },
     mcp: {
-      clients: [],
-      tools: [],
+      clients: modeAfterMcpWait
+        ? [{ type: 'pending', name: 'demo' }]
+        : [],
+      tools: [] as Array<{ name: string }>,
     },
     todos: {},
   }
+  let appStateReads = 0
 
   return {
     options: {
@@ -192,11 +462,20 @@ function createToolUseContext(
       },
     },
     abortController: new AbortController(),
+    replInnerExecution,
     readFileState: createFileStateCacheWithSizeLimit(
       READ_FILE_STATE_CACHE_SIZE,
     ),
     messages: [],
-    getAppState: () => appState,
+    getAppState: () => {
+      appStateReads += 1
+      if (modeAfterMcpWait && appStateReads > 1) {
+        appState.toolPermissionContext.mode = modeAfterMcpWait
+        appState.mcp.clients = []
+        appState.mcp.tools = [{ name: 'mcp__demo__inspect' }]
+      }
+      return appState
+    },
     setAppState: () => {},
     setInProgressToolUseIDs: () => {},
     setResponseLength: () => {},

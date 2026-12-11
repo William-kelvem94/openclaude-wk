@@ -118,7 +118,7 @@ test('detects AI/ML API from descriptor route metadata', async () => {
 
   expect(
     getLocalOpenAICompatibleProviderLabel('https://api.aimlapi.com/v1'),
-  ).toBe('AI/ML API')
+  ).toBe('aimlapi.com')
 })
 
 test('detects Z.AI from descriptor route metadata', async () => {
@@ -154,6 +154,12 @@ test('falls back to a generic local openai-compatible label', async () => {
 
   expect(
     getLocalOpenAICompatibleProviderLabel('http://127.0.0.1:8080/v1'),
+  ).toBe('Local OpenAI-compatible')
+  expect(
+    getLocalOpenAICompatibleProviderLabel('http://localhost:8000/v1'),
+  ).toBe('Local OpenAI-compatible')
+  expect(
+    getLocalOpenAICompatibleProviderLabel('http://127.0.0.1:8000/v1'),
   ).toBe('Local OpenAI-compatible')
 })
 

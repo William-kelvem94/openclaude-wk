@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import type { Message } from '../../types/message.js'
 
@@ -39,7 +40,7 @@ describe('projectView', () => {
   // Reset and rebuild a known commit before EACH test so outcomes never depend
   // on shared module state or test execution order.
   beforeEach(async () => {
-    process.env.CLAUDE_CONTEXT_COLLAPSE = '1'
+    process.env.OPENCLAUDE_CONTEXT_COLLAPSE = '1'
     const idx = await import('./index.js')
     idx.resetContextCollapse()
     idx.initContextCollapse()
@@ -61,7 +62,7 @@ describe('projectView', () => {
   })
 
   afterEach(async () => {
-    delete process.env.CLAUDE_CONTEXT_COLLAPSE
+    delete process.env.OPENCLAUDE_CONTEXT_COLLAPSE
     const idx = await import('./index.js')
     idx.resetContextCollapse()
   })
@@ -73,7 +74,7 @@ describe('projectView', () => {
 
     expect(result.length).toBe(2)
     expect(result[0]!.type).toBe('system')
-    expect((result[0]! as any).content).toContain('test summary')
+    expect((result[0]!).content).toContain('test summary')
     expect(result[1]!.uuid).toBe(uid('c'))
   })
 
@@ -93,12 +94,11 @@ describe('projectView', () => {
     expect(serialized).toContain('<collapsed')
   })
 
-  test('collapsed summary stays meta so the snip sweep cannot remove it', async () => {
-    // Regression: the system->user conversion in normalizeMessagesForAPI must
-    // preserve isMeta on the collapse placeholder. The snip-tag sweep
-    // (appendMessageTagToUserMessage) skips isMeta messages; if the conversion
-    // drops the flag, HISTORY_SNIP tags the summary with a snip_id and SnipTool
-    // can remove the only replacement for the archived span.
+  test('collapsed summary merged with real input stays non-snippable', async () => {
+    // The system->user conversion preserves isMeta on the collapse placeholder.
+    // An active HISTORY_SNIP runtime clears it when adjacent real input merges;
+    // otherwise the legacy meta contract remains. The isCollapseSummary marker
+    // independently keeps the archived-span replacement out of the snip sweep.
     const mod = await import('./operations.js')
     const { normalizeMessagesForAPI, appendMessageTagToUserMessage } =
       await import('../../utils/messages.js')
@@ -110,9 +110,14 @@ describe('projectView', () => {
     )
     expect(summaryMsg).toBeDefined()
     expect(summaryMsg!.type).toBe('user')
-    expect((summaryMsg as { isMeta?: boolean }).isMeta).toBe(true)
+    expect((summaryMsg as { isMeta?: boolean }).isMeta).toBe(
+      feature('HISTORY_SNIP') ? undefined : true,
+    )
+    expect(
+      (summaryMsg as { isCollapseSummary?: boolean }).isCollapseSummary,
+    ).toBe(true)
 
-    // With snip injection enabled the sweep leaves the meta summary untagged...
+    // With snip injection enabled the sweep leaves the collapse summary untagged...
     const swept = appendMessageTagToUserMessage(summaryMsg as never)
     expect(JSON.stringify(swept.message.content)).not.toContain('snip_id=')
     // ...while a normal (non-meta) user message still gets a snip id, so the

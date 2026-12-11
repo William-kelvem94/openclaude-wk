@@ -1,3 +1,4 @@
+import { snapshotEnv } from '../test/envSnapshot.js'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 const actualSettings = await import('../utils/settings/settings.js')
@@ -36,19 +37,21 @@ import {
 
 const ENV_KEYS = [
   'CI',
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_MISTRAL',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_GEMINI_VERTEX',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_MISTRAL',
   'OPENAI_BASE_URL',
   'OPENAI_API_KEY',
   'OPENAI_MODEL',
+  'OPENCLAUDE_PROVIDER_ROUTE_ID',
   'GEMINI_MODEL',
   'MISTRAL_MODEL',
   'ANTHROPIC_MODEL',
-  'CLAUDE_MODEL',
+  'OPENCLAUDE_MODEL',
   'NVIDIA_NIM',
   'MINIMAX_API_KEY',
   'XAI_API_KEY',
@@ -63,6 +66,7 @@ const originalEnv: Record<string, string | undefined> = {}
 const originalMacro = (globalThis as Record<string, unknown>).MACRO
 const originalIsTTY = process.stdout.isTTY
 const originalWrite = process.stdout.write
+const originalColumns = process.stdout.columns
 // `model` is a legacy loose key not declared on GlobalConfig.
 const originalModel = (getGlobalConfig() as GlobalConfig & Record<string, unknown>).model
 
@@ -89,6 +93,10 @@ afterEach(() => {
     configurable: true,
     value: originalIsTTY,
   })
+  Object.defineProperty(process.stdout, 'columns', {
+    configurable: true,
+    value: originalColumns,
+  })
   process.stdout.write = originalWrite
   for (const key of ENV_KEYS) {
     if (originalEnv[key] === undefined) {
@@ -100,7 +108,7 @@ afterEach(() => {
 })
 
 function setupOpenAIMode(baseUrl: string, model: string): void {
-  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENCLAUDE_USE_OPENAI = '1'
   process.env.OPENAI_BASE_URL = baseUrl
   process.env.OPENAI_MODEL = model
   process.env.OPENAI_API_KEY = 'test-key'
@@ -123,10 +131,103 @@ describe('printStartupScreen logo', () => {
     printStartupScreen()
 
     const plainOutput = stripAnsi(output)
-    expect(plainOutput).toContain('███████╗ ████████╗')
-    expect(plainOutput).toContain('██╔═══██╗ ██╔═════╝')
-    expect(plainOutput).toContain('███████╔╝ ████████╗')
-    expect(plainOutput).not.toContain('████████║ ████████╗')
+    expect(plainOutput).toContain('██████╗  ███████╗')
+    expect(plainOutput).toContain('██║  ██║ █████╗')
+    expect(plainOutput).toContain('██████╔╝ ███████╗')
+    expect(plainOutput).not.toContain('██║   ██║ █████╗')
+  })
+})
+
+// --- Logo layout: one centered row on wide terminals, stacked fallback ---
+
+function renderStartupScreen(columns: number): string {
+  ;(globalThis as Record<string, unknown>).MACRO = { VERSION: 'test-version' }
+  Object.defineProperty(process.stdout, 'isTTY', {
+    configurable: true,
+    value: true,
+  })
+  Object.defineProperty(process.stdout, 'columns', {
+    configurable: true,
+    value: columns,
+  })
+
+  let output = ''
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    output += chunk.toString()
+    return true
+  }) as typeof process.stdout.write
+
+  printStartupScreen()
+
+  process.stdout.write = originalWrite
+  return stripAnsi(output)
+}
+
+function logoLines(plainOutput: string): string[] {
+  // Letter rows contain █; the bottom shadow row only ╚═╝ glyphs. Neither
+  // pattern occurs in the tagline, info box, or version line.
+  return plainOutput.split('\n').filter(line => line.includes('█') || line.includes('╚═╝'))
+}
+
+// Visible widths of the current art: OPEN 38 + gap 2 + CLAUDE 54.
+const ONE_ROW_WIDTH = 94
+const BOX_WIDTH = 62
+
+describe('printStartupScreen layout', () => {
+  test('wide terminal renders OPEN and CLAUDE side by side as one 6-line block', () => {
+    const out = renderStartupScreen(120)
+    const logo = logoLines(out)
+    expect(logo).toHaveLength(6)
+    // End of N (OPEN) and start of C (CLAUDE) share a line
+    expect(logo[0]).toContain('███╗   ██╗   ██████╗ ██╗')
+  })
+
+  test('one-row logo is centered and rows are aligned as a block', () => {
+    const out = renderStartupScreen(120)
+    const logo = logoLines(out)
+    const pad = ' '.repeat(Math.floor((120 - ONE_ROW_WIDTH) / 2))
+    expect(logo[1]!.startsWith(`${pad}██╔═══██╗`)).toBe(true)
+    expect(logo[4]!.startsWith(`${pad}╚██████╔╝`)).toBe(true)
+    for (const line of out.split('\n')) {
+      expect(line.length).toBeLessThanOrEqual(120)
+    }
+  })
+
+  test('narrow terminal falls back to two stacked centered blocks', () => {
+    const out = renderStartupScreen(80)
+    expect(logoLines(out)).toHaveLength(12)
+    expect(out).not.toContain('███╗   ██╗   ██████╗')
+    for (const line of out.split('\n')) {
+      expect(line.length).toBeLessThanOrEqual(80)
+    }
+  })
+
+  test('layout switches exactly at the one-row width', () => {
+    expect(logoLines(renderStartupScreen(ONE_ROW_WIDTH))).toHaveLength(6)
+    expect(logoLines(renderStartupScreen(ONE_ROW_WIDTH - 1))).toHaveLength(12)
+  })
+
+  test('provider box, tagline, and version line are centered', () => {
+    const out = renderStartupScreen(120)
+    const lines = out.split('\n')
+
+    // The logo letterforms also contain ╔ — the box's top border is the line
+    // that starts with it.
+    const boxTop = lines.find(line => line.trimStart().startsWith('╔'))
+    expect(boxTop).toBeDefined()
+    expect(boxTop!.indexOf('╔')).toBe(Math.floor((120 - BOX_WIDTH) / 2))
+
+    const tagline = lines.find(line => line.includes('✦'))
+    expect(tagline).toBeDefined()
+    expect(tagline!.indexOf('✦')).toBe(
+      Math.floor((120 - tagline!.trim().length) / 2),
+    )
+
+    const version = lines.find(line => line.includes('openclaude v'))
+    expect(version).toBeDefined()
+    expect(version!.indexOf('openclaude')).toBe(
+      Math.floor((120 - version!.trim().length) / 2),
+    )
   })
 })
 
@@ -305,15 +406,15 @@ describe('detectProvider — modelOverride from --model flag', () => {
     expect(result.model).toContain('opus')
   })
 
-  test('modelOverride takes priority over CLAUDE_MODEL env var', () => {
-    process.env.CLAUDE_MODEL = 'claude-haiku-4-5-20251001'
+  test('modelOverride takes priority over OPENCLAUDE_MODEL env var', () => {
+    process.env.OPENCLAUDE_MODEL = 'claude-haiku-4-5-20251001'
     const result = detectProvider('claude-opus-4-6')
     expect(result.name).toBe('Anthropic')
     expect(result.model).toContain('opus')
   })
 
   test('modelOverride works for OpenAI provider', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_API_KEY = 'test-key'
     process.env.OPENAI_MODEL = 'gpt-4o'
     const result = detectProvider('gpt-4-turbo')
@@ -321,20 +422,20 @@ describe('detectProvider — modelOverride from --model flag', () => {
   })
 
   test('modelOverride works for Gemini provider', () => {
-    process.env.CLAUDE_CODE_USE_GEMINI = '1'
+    process.env.OPENCLAUDE_USE_GEMINI = '1'
     const result = detectProvider('gemini-2.5-pro')
     expect(result.name).toBe('Google AI / Gemini')
     expect(result.model).toBe('gemini-2.5-pro')
   })
 
   test('modelOverride works for Mistral provider', () => {
-    process.env.CLAUDE_CODE_USE_MISTRAL = '1'
+    process.env.OPENCLAUDE_USE_MISTRAL = '1'
     const result = detectProvider('mistral-large-latest')
     expect(result.model).toBe('mistral-large-latest')
   })
 
   test('modelOverride works for GitHub provider', () => {
-    process.env.CLAUDE_CODE_USE_GITHUB = '1'
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
     const result = detectProvider('gpt-4o')
     expect(result.model).toContain('gpt-4o')
   })
@@ -352,4 +453,32 @@ describe('detectProvider — modelOverride from --model flag', () => {
     expect(result.name).toBe('Anthropic')
     expect(result.model).toContain('sonnet')
   })
+})
+
+test.each([
+  ['my-project', undefined, 'my-project'],
+  [undefined, 'adc', '<ADC-resolved project>'],
+] as const)('native startup displays the project or ADC placeholder', (project, mode, displayed) => {
+  const restore = snapshotEnv(['OPENCLAUDE_USE_GEMINI_VERTEX', 'GEMINI_VERTEX_PROJECT',
+    'GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'GOOGLE_PROJECT_ID',
+    'GEMINI_VERTEX_LOCATION', 'GEMINI_VERTEX_MODEL', 'GEMINI_VERTEX_AUTH_MODE'], { clear: true })
+  try {
+    process.env.OPENCLAUDE_USE_GEMINI_VERTEX = 'yes'
+    if (project) process.env.GEMINI_VERTEX_PROJECT = project
+    if (mode) process.env.GEMINI_VERTEX_AUTH_MODE = mode
+    expect(detectProvider()).toMatchObject({
+      name: 'Gemini Vertex', model: 'gemini-3.8-flash',
+      baseUrl: 'https://aiplatform.googleapis.com/v1/projects/' + displayed + '/locations/global',
+    })
+  } finally {
+    restore()
+  }
+})
+
+test('localhost:8000 labels as generic local unless rapid-mlx is explicitly selected', () => {
+  setupOpenAIMode('http://localhost:8000/v1', 'Qwen/Qwen3-8B')
+  expect(detectProvider().name).toBe('Local OpenAI-compatible')
+
+  process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'rapid-mlx'
+  expect(detectProvider().name).toBe('Rapid-MLX')
 })

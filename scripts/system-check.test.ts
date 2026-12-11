@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
 import {
   buildMemoryGuardChecks,
   buildSandboxRuntimeCheck,
+  checkWebSearchEnv,
   checkOpenAIEnv,
   checkNodeVersion,
   formatReachabilityFailureDetail,
@@ -11,42 +15,118 @@ import {
   serializeSafeEnvSummary,
 } from './system-check.ts'
 import { DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP } from '../src/utils/maxActiveMessages.ts'
+import { resetSettingsCache } from '../src/utils/settings/settingsCache.ts'
 
 const ENV_KEYS = [
-  'CLAUDE_CODE_USE_OPENAI',
-  'CLAUDE_CODE_USE_GITHUB',
-  'CLAUDE_CODE_USE_GEMINI',
-  'CLAUDE_CODE_USE_MISTRAL',
-  'CLAUDE_CODE_SIMPLE',
+  'OPENCLAUDE_USE_OPENAI',
+  'OPENCLAUDE_USE_GITHUB',
+  'OPENCLAUDE_USE_GEMINI',
+  'OPENCLAUDE_USE_MISTRAL',
+  'OPENCLAUDE_USE_BEDROCK',
+  'OPENCLAUDE_USE_VERTEX',
+  'OPENCLAUDE_USE_FOUNDRY',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED',
+  'OPENCLAUDE_PROVIDER_PROFILE_ENV_APPLIED_ID',
+  'OPENCLAUDE_PROVIDER_ROUTE_ID',
+  'OPENCLAUDE_DEFAULT_STARTUP_PROVIDER',
+  'OPENCLAUDE_SIMPLE',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_BEDROCK_BASE_URL',
+  'ANTHROPIC_VERTEX_BASE_URL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GEMINI_MODEL',
+  'GEMINI_BASE_URL',
+  'GEMINI_AUTH_MODE',
+  'GEMINI_ACCESS_TOKEN',
   'MISTRAL_API_KEY',
   'MISTRAL_MODEL',
+  'MISTRAL_BASE_URL',
   'OPENAI_MODEL',
   'OPENAI_BASE_URL',
+  'OPENAI_API_BASE',
+  'OPENAI_API_FORMAT',
+  'OPENAI_AUTH_HEADER',
+  'OPENAI_AUTH_SCHEME',
+  'OPENAI_AUTH_HEADER_VALUE',
   'OPENAI_API_KEYS',
   'OPENAI_API_KEY',
   'OPENGATEWAY_API_KEY',
   'GITHUB_TOKEN',
   'GH_TOKEN',
+  'GITHUB_COPILOT_KEY',
+  'GITHUB_ENTERPRISE_URL',
   'CODEX_API_KEY',
+  'CODEX_CREDENTIAL_SOURCE',
   'CODEX_AUTH_JSON_PATH',
   'CODEX_HOME',
+  'CHATGPT_ACCOUNT_ID',
+  'CODEX_ACCOUNT_ID',
+  'NVIDIA_NIM',
+  'NVIDIA_API_KEY',
+  'NVIDIA_MODEL',
+  'MINIMAX_API_KEY',
+  'MINIMAX_BASE_URL',
+  'MINIMAX_MODEL',
+  'BANKR_BASE_URL',
+  'BNKR_API_KEY',
+  'BANKR_MODEL',
+  'XAI_API_KEY',
+  'XAI_CREDENTIAL_SOURCE',
+  'AIMLAPI_API_KEY',
+  'VENICE_API_KEY',
+  'MIMO_API_KEY',
+  'ATLAS_CLOUD_API_KEY',
+  'GMI_API_KEY',
+  'APISMART_API_KEY',
+  'APISMART_MODEL',
+  'NEARAI_API_KEY',
+  'FIREWORKS_API_KEY',
+  'CLINE_API_KEY',
+  'OPENCODE_API_KEY',
   'DISABLE_COMPACT',
   'DISABLE_AUTO_COMPACT',
   'OPENCLAUDE_MAX_ACTIVE_MESSAGES',
   'OPENCLAUDE_MAX_ACTIVE_MESSAGES_HARD_CAP',
   'OPENCLAUDE_MAX_MEMORY_MB',
+  'OPENCLAUDE_CONFIG_DIR',
+  'WEB_SEARCH_PROVIDER',
+  'WEB_SEARCH_TIMEOUT_SEC',
+  'WEB_SEARCH_API',
+  'WEB_PROVIDER',
+  'WEB_URL_TEMPLATE',
+  'WEB_KEY',
+  'GOOGLE_CSE_ID',
+  'FIRECRAWL_API_KEY',
+  'FIRECRAWL_API_URL',
+  'OLLAMA_API_KEY',
+  'OLLAMA_BASE_URL',
+  'TAVILY_API_KEY',
+  'EXA_API_KEY',
+  'YOU_API_KEY',
+  'JINA_API_KEY',
+  'BRAVE_API_KEY',
+  'BING_API_KEY',
+  'MOJEEK_API_KEY',
+  'LINKUP_API_KEY',
 ] as const
 
 const originalEnv: Record<string, string | undefined> = {}
+let tempConfigDir: string | undefined
 
 beforeEach(() => {
   for (const key of ENV_KEYS) {
     originalEnv[key] = process.env[key]
     delete process.env[key]
   }
+  tempConfigDir = mkdtempSync(join(tmpdir(), 'openclaude-system-check-'))
+  process.env.OPENCLAUDE_CONFIG_DIR = tempConfigDir
+  resetSettingsCache()
 })
 
 afterEach(() => {
@@ -56,6 +136,11 @@ afterEach(() => {
     } else {
       process.env[key] = originalEnv[key]
     }
+  }
+  resetSettingsCache()
+  if (tempConfigDir) {
+    rmSync(tempConfigDir, { recursive: true, force: true })
+    tempConfigDir = undefined
   }
 })
 
@@ -156,7 +241,7 @@ describe('formatReachabilityFailureDetail', () => {
 describe('system-check provider diagnostics', () => {
   test('redacts descriptor-declared provider secret values in displayed model fields', () => {
     const providerSecret = 'ogw-provider-secret'
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://opengateway.gitlawb.com/v1'
     process.env.OPENAI_MODEL = providerSecret
     process.env.OPENGATEWAY_API_KEY = providerSecret
@@ -170,7 +255,7 @@ describe('system-check provider diagnostics', () => {
 
   test('summarizes descriptor-declared provider credentials without exposing values', () => {
     const providerSecret = 'ogw-provider-secret'
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://opengateway.gitlawb.com/v1'
     process.env.OPENAI_MODEL = providerSecret
     process.env.OPENGATEWAY_API_KEY = providerSecret
@@ -183,8 +268,8 @@ describe('system-check provider diagnostics', () => {
   })
 
   test('does not use active GitHub credentials for a default OpenAI base URL', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
-    process.env.CLAUDE_CODE_USE_GITHUB = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_GITHUB = '1'
     process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
     process.env.GITHUB_TOKEN = 'ghp_FAKEgithubToken0123456789'
     delete process.env.OPENAI_API_KEY
@@ -205,7 +290,7 @@ describe('system-check provider diagnostics', () => {
   })
 
   test('falls back to OPENAI_API_KEY when OPENAI_API_KEYS is delimiter-only', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
     process.env.OPENAI_MODEL = 'gpt-4o'
     process.env.OPENAI_API_KEYS = ', ,'
@@ -226,7 +311,7 @@ describe('system-check provider diagnostics', () => {
   })
 
   test('accepts valid OPENAI_API_KEYS before placeholder OPENAI_API_KEY fallback', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
     process.env.OPENAI_MODEL = 'gpt-4o'
     process.env.OPENAI_API_KEYS = 'sk-openai-a,sk-openai-b'
@@ -247,7 +332,7 @@ describe('system-check provider diagnostics', () => {
   })
 
   test('rejects placeholder values inside OPENAI_API_KEYS pools', () => {
-    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
     process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
     process.env.OPENAI_MODEL = 'gpt-4o'
     process.env.OPENAI_API_KEYS = 'sk-openai-a,SUA_CHAVE'
@@ -266,8 +351,546 @@ describe('system-check provider diagnostics', () => {
   })
 })
 
+describe('system-check WebSearch diagnostics', () => {
+  const reliableBackendHint =
+    'OLLAMA_BASE_URL, OLLAMA_API_KEY, FIRECRAWL_API_KEY, TAVILY_API_KEY, EXA_API_KEY, YOU_API_KEY, JINA_API_KEY, BRAVE_API_KEY, BING_API_KEY, MOJEEK_API_KEY, or LINKUP_API_KEY'
+
+  function expectWebSearchBackend(
+    ok: boolean,
+    detail: string,
+    timeoutSeconds: string | false = '15',
+  ) {
+    expect(checkWebSearchEnv()).toEqual([
+      {
+        ok,
+        label: 'Web search backend',
+        detail: timeoutSeconds === false
+          ? detail
+          : `${detail} Built-in provider timeout: ${timeoutSeconds}s.`,
+      },
+    ])
+  }
+
+  function useOpenAICompatibleProvider() {
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_MODEL = 'gpt-4o'
+    process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
+  }
+
+  function useOpenAICompatibleProviderWithoutModel() {
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1'
+  }
+
+  test('reports auto mode using native first-party search before adapters', () => {
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; firstParty native web search will be used before adapter providers.',
+      false,
+    )
+  })
+
+  test('reports configured API-backed providers when auto mode uses native search first', () => {
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; firstParty native web search will be used before adapter providers. Configured API-backed providers: brave.',
+      false,
+    )
+  })
+
+  test('fails auto mode for unsupported Vertex native model instead of claiming DuckDuckGo fallback', () => {
+    process.env.OPENCLAUDE_USE_VERTEX = '1'
+    process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-3-7-sonnet@20250219'
+
+    expectWebSearchBackend(
+      false,
+      `WEB_SEARCH_PROVIDER=auto selected, but vertex model claude-3-7-sonnet@20250219 does not support native web search and runtime will not use adapter providers in auto mode. Use a Claude 4 Vertex model or set an explicit WEB_SEARCH_PROVIDER adapter mode with ${reliableBackendHint}.`,
+      false,
+    )
+  })
+
+  test('fails auto mode for unsupported Vertex native model even when adapter keys are configured', () => {
+    process.env.OPENCLAUDE_USE_VERTEX = '1'
+    process.env.ANTHROPIC_DEFAULT_SONNET_MODEL = 'claude-3-7-sonnet@20250219'
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      false,
+      `WEB_SEARCH_PROVIDER=auto selected, but vertex model claude-3-7-sonnet@20250219 does not support native web search and runtime will not use adapter providers in auto mode. Use a Claude 4 Vertex model or set an explicit WEB_SEARCH_PROVIDER adapter mode with ${reliableBackendHint}. Configured API-backed providers: brave.`,
+      false,
+    )
+  })
+
+  test('reports auto mode with only DuckDuckGo fallback available', () => {
+    useOpenAICompatibleProvider()
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search.`,
+    )
+  })
+
+  test('uses the runtime OpenAI default model in auto mode when OPENAI_MODEL is unset', () => {
+    useOpenAICompatibleProviderWithoutModel()
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search.`,
+    )
+  })
+
+  test('reports the configured built-in provider timeout', () => {
+    useOpenAICompatibleProvider()
+    process.env.WEB_SEARCH_TIMEOUT_SEC = '30'
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search.`,
+      '30',
+    )
+  })
+
+  test('reports Firecrawl cloud URL without an API key in auto mode with DuckDuckGo fallback', () => {
+    useOpenAICompatibleProvider()
+    process.env.FIRECRAWL_API_URL = 'https://api.firecrawl.dev'
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search. FIRECRAWL_API_URL points to the Firecrawl cloud API but FIRECRAWL_API_KEY is missing; runtime will try firecrawl first and then fall through to the next provider in auto mode.`,
+    )
+  })
+
+  test('reports Firecrawl cloud URL without an API key in auto mode with a later API fallback', () => {
+    useOpenAICompatibleProvider()
+    process.env.FIRECRAWL_API_URL = 'https://api.firecrawl.dev'
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; configured providers: brave; fallback includes duckduckgo. FIRECRAWL_API_URL points to the Firecrawl cloud API but FIRECRAWL_API_KEY is missing; runtime will try firecrawl first and then fall through to the next provider in auto mode.',
+    )
+  })
+
+  test('reports configured API-backed providers in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+    process.env.EXA_API_KEY = 'exa-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; configured providers: exa, brave; fallback includes duckduckgo.',
+    )
+  })
+
+  test('reports the active Ollama search adapter in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.OPENAI_BASE_URL = 'http://localhost:11434/v1'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; configured providers: ollama; fallback includes duckduckgo.',
+    )
+  })
+
+  test('reports malformed Ollama local configuration in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.OLLAMA_BASE_URL = 'not a url'
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search. OLLAMA_BASE_URL is invalid; runtime will skip ollama and fall through to the next provider in auto mode.`,
+    )
+  })
+
+  test('reports hosted Ollama fallback when its local URL is malformed in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.OLLAMA_BASE_URL = 'not a url'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; configured providers: ollama; fallback includes duckduckgo. OLLAMA_BASE_URL is invalid; runtime will skip local Ollama search and use the hosted Ollama API.',
+    )
+  })
+
+  test.each(['undefined', 'null', 'SUA_CHAVE', ' sua_chave '])(
+    'does not report hosted fallback for an %s Ollama key placeholder in auto mode',
+    placeholder => {
+      useOpenAICompatibleProvider()
+      process.env.OLLAMA_BASE_URL = 'not a url'
+      process.env.OLLAMA_API_KEY = placeholder
+
+      expectWebSearchBackend(
+        true,
+        `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search. OLLAMA_BASE_URL is invalid; runtime will skip ollama and fall through to the next provider in auto mode.`,
+      )
+    },
+  )
+
+  test('reports a malformed active Ollama endpoint in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = 'ftp://ollama.internal/v1'
+
+    expectWebSearchBackend(
+      true,
+      `WEB_SEARCH_PROVIDER=auto; only DuckDuckGo fallback is available. DuckDuckGo scraping can be rate-limited from datacenter/VPN/repeated-request networks. Configure ${reliableBackendHint} for reliable search. Active Ollama provider endpoint is invalid; runtime will skip ollama and fall through to the next provider in auto mode.`,
+    )
+  })
+
+  test('reports hosted fallback for a malformed active Ollama endpoint in auto mode', () => {
+    useOpenAICompatibleProvider()
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = 'ftp://ollama.internal/v1'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=auto; configured providers: ollama; fallback includes duckduckgo. Active Ollama provider endpoint is invalid; runtime will skip local Ollama search and use the hosted Ollama API.',
+    )
+  })
+
+  test('fails explicit provider mode when required credentials are missing', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'brave'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=brave but BRAVE_API_KEY is missing.',
+    )
+  })
+
+  test('passes explicit provider mode when required credentials are configured', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'brave'
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=brave; BRAVE_API_KEY configured.',
+    )
+  })
+
+  test('passes explicit Ollama mode with the active local provider endpoint', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = 'https://models.example.com/v1'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; active Ollama provider endpoint configured.',
+    )
+  })
+
+  test.each(['undefined', 'null'])(
+    'uses OPENAI_API_BASE when OPENAI_BASE_URL is the %s placeholder',
+    placeholder => {
+      process.env.WEB_SEARCH_PROVIDER = 'ollama'
+      process.env.OPENCLAUDE_USE_OPENAI = '1'
+      process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+      process.env.OPENAI_BASE_URL = placeholder
+      process.env.OPENAI_API_BASE = 'http://localhost:11434/v1'
+
+      expectWebSearchBackend(
+        true,
+        'WEB_SEARCH_PROVIDER=ollama; active Ollama provider endpoint configured.',
+      )
+    },
+  )
+
+  test('passes explicit Ollama mode with local and hosted fallback configuration', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OLLAMA_BASE_URL = 'http://localhost:11434'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; OLLAMA_BASE_URL and OLLAMA_API_KEY configured.',
+    )
+  })
+
+  test('fails explicit Ollama mode without a local endpoint or hosted credential', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=ollama but an active Ollama provider, OLLAMA_BASE_URL, or OLLAMA_API_KEY is missing.',
+    )
+  })
+
+  test('diagnoses malformed Ollama local configuration without throwing', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OLLAMA_BASE_URL = 'not a url'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=ollama but OLLAMA_BASE_URL is not a valid HTTP(S) URL.',
+    )
+  })
+
+  test('reports hosted fallback when the Ollama local URL is malformed', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OLLAMA_BASE_URL = 'not a url'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; OLLAMA_API_KEY configured; OLLAMA_BASE_URL is invalid and local search will be skipped.',
+    )
+  })
+
+  test('does not treat a whitespace-only Ollama key as hosted fallback', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OLLAMA_BASE_URL = 'not a url'
+    process.env.OLLAMA_API_KEY = '   '
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=ollama but OLLAMA_BASE_URL is not a valid HTTP(S) URL.',
+    )
+  })
+
+  test.each(['undefined', 'null', 'SUA_CHAVE', ' sua_chave '])(
+    'does not treat an %s Ollama key placeholder as hosted fallback',
+    placeholder => {
+      process.env.WEB_SEARCH_PROVIDER = 'ollama'
+      process.env.OLLAMA_BASE_URL = 'not a url'
+      process.env.OLLAMA_API_KEY = placeholder
+
+      expectWebSearchBackend(
+        false,
+        'WEB_SEARCH_PROVIDER=ollama but OLLAMA_BASE_URL is not a valid HTTP(S) URL.',
+      )
+    },
+  )
+
+  test('does not report whitespace-only Ollama endpoints as configured', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OLLAMA_BASE_URL = '   '
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = '   '
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; OLLAMA_API_KEY configured.',
+    )
+  })
+
+  test('diagnoses a malformed active Ollama endpoint without a hosted key', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = 'ftp://ollama.internal/v1'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=ollama but active Ollama provider endpoint is not a valid HTTP(S) URL.',
+    )
+  })
+
+  test('reports hosted fallback for a malformed active Ollama endpoint', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENCLAUDE_PROVIDER_ROUTE_ID = 'ollama'
+    process.env.OPENAI_BASE_URL = 'ftp://ollama.internal/v1'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; OLLAMA_API_KEY configured; active Ollama provider endpoint is invalid and local search will be skipped.',
+    )
+  })
+
+  test('does not infer an active Ollama endpoint from a hostname substring', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'ollama'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://my-ollama.internal/v1'
+    process.env.OLLAMA_API_KEY = 'ollama-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=ollama; OLLAMA_API_KEY configured.',
+    )
+  })
+
+  test('reports supported native mode without requiring API-backed provider credentials', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'native'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=native selected; firstParty provider supports native web search.',
+      false,
+    )
+  })
+
+  test('reports configured API-backed providers when native mode is selected', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'native'
+    process.env.BRAVE_API_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=native selected; firstParty provider supports native web search. Configured API-backed providers: brave.',
+      false,
+    )
+  })
+
+  test('fails native mode when the active provider does not support native web search', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'native'
+    useOpenAICompatibleProvider()
+
+    expectWebSearchBackend(
+      false,
+      `WEB_SEARCH_PROVIDER=native selected, but openai provider does not support native web search. Configure ${reliableBackendHint}, or switch to an Anthropic, Vertex, Foundry, or Codex responses provider.`,
+      false,
+    )
+  })
+
+  test('uses the runtime OpenAI default model in native mode when OPENAI_MODEL is unset', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'native'
+    useOpenAICompatibleProviderWithoutModel()
+
+    expectWebSearchBackend(
+      false,
+      `WEB_SEARCH_PROVIDER=native selected, but openai provider does not support native web search. Configure ${reliableBackendHint}, or switch to an Anthropic, Vertex, Foundry, or Codex responses provider.`,
+      false,
+    )
+  })
+
+  test('fails native mode for Codex aliases when the runtime tool gate rejects that provider', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'native'
+    process.env.OPENCLAUDE_USE_OPENAI = '1'
+    process.env.OPENAI_MODEL = 'codexspark'
+
+    expectWebSearchBackend(
+      false,
+      `WEB_SEARCH_PROVIDER=native selected, but codex provider does not support native web search. Configure ${reliableBackendHint}, or switch to an Anthropic, Vertex, Foundry, or Codex responses provider.`,
+      false,
+    )
+  })
+
+  test('fails Firecrawl cloud mode when the API key is missing', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'firecrawl'
+    process.env.FIRECRAWL_API_URL = 'https://api.firecrawl.dev'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=firecrawl but FIRECRAWL_API_KEY is missing for the Firecrawl cloud API.',
+    )
+  })
+
+  test('passes Firecrawl self-hosted mode without an API key', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'firecrawl'
+    process.env.FIRECRAWL_API_URL = 'https://self-hosted.firecrawl.dev'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=firecrawl; FIRECRAWL_API_URL configured.',
+    )
+  })
+
+  test('does not classify Firecrawl proxy URLs as the cloud API', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'firecrawl'
+    process.env.FIRECRAWL_API_URL = 'https://proxy.example.com/api.firecrawl.dev'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=firecrawl; FIRECRAWL_API_URL configured.',
+    )
+  })
+
+  test('fails custom Google preset when GOOGLE_CSE_ID is missing', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'custom'
+    process.env.WEB_PROVIDER = 'google'
+    process.env.WEB_KEY = 'google-secret-value-123'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=google but GOOGLE_CSE_ID is missing.',
+      false,
+    )
+  })
+
+  test('fails custom Google preset when WEB_KEY is missing', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'custom'
+    process.env.WEB_PROVIDER = 'google'
+    process.env.GOOGLE_CSE_ID = 'cse-test-id'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=google but WEB_KEY is missing.',
+      false,
+    )
+  })
+
+  test('passes custom Google preset when required preset credentials are configured', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'custom'
+    process.env.WEB_PROVIDER = 'google'
+    process.env.WEB_KEY = 'google-secret-value-123'
+    process.env.GOOGLE_CSE_ID = 'cse-test-id'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=custom; WEB_PROVIDER, WEB_KEY, and GOOGLE_CSE_ID configured.',
+      false,
+    )
+  })
+
+  test('fails custom preset when WEB_PROVIDER has surrounding whitespace', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'custom'
+    process.env.WEB_PROVIDER = 'brave '
+    process.env.WEB_KEY = 'brave-secret-value-123'
+
+    expectWebSearchBackend(
+      false,
+      'WEB_SEARCH_PROVIDER=custom with WEB_PROVIDER=brave but the raw WEB_PROVIDER value has surrounding whitespace and does not match a runtime custom preset. Remove the whitespace or configure WEB_SEARCH_API or WEB_URL_TEMPLATE.',
+      false,
+    )
+  })
+
+  test('passes custom provider with surrounding whitespace when a custom endpoint is configured', () => {
+    process.env.WEB_SEARCH_PROVIDER = 'custom'
+    process.env.WEB_PROVIDER = 'brave '
+    process.env.WEB_SEARCH_API = 'https://example.com/search'
+
+    expectWebSearchBackend(
+      true,
+      'WEB_SEARCH_PROVIDER=custom; WEB_PROVIDER and WEB_SEARCH_API configured.',
+      false,
+    )
+  })
+
+  test('does not expose WebSearch secret values in diagnostics', () => {
+    const secret = 'brave-secret-value-123'
+    process.env.WEB_SEARCH_PROVIDER = 'brave'
+    process.env.BRAVE_API_KEY = secret
+
+    const results = checkWebSearchEnv()
+    const serialized = JSON.stringify(results)
+
+    expect(serialized).toContain('BRAVE_API_KEY configured')
+    expect(serialized).not.toContain(secret)
+  })
+})
+
 describe('system-check memory guard diagnostics', () => {
-  test('reports safe default auto-compact and hard-cap guards', () => {
+  test('reports explicit off without a legacy message-count override', () => {
+    const results = buildMemoryGuardChecks({
+      autoCompactEnabled: true,
+      maxMessagesCompactionThreshold: 'off',
+      env: {},
+    })
+
+    expect(results).toContainEqual({
+      ok: true,
+      label: 'Auto-compact guard',
+      detail: `Enabled; message-count threshold off; hard cap ${DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP}.`,
+    })
+  })
+
+  test('reports the effective default auto-compact and hard-cap guards', () => {
     const results = buildMemoryGuardChecks({
       autoCompactEnabled: true,
       maxMessagesCompactionThreshold: undefined,
@@ -277,7 +900,7 @@ describe('system-check memory guard diagnostics', () => {
     expect(results).toContainEqual({
       ok: true,
       label: 'Auto-compact guard',
-      detail: `Enabled; message-count threshold off; hard cap ${DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP}.`,
+      detail: `Enabled; message-count threshold 200; hard cap ${DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP}.`,
     })
     expect(results).toContainEqual({
       ok: true,
@@ -286,6 +909,36 @@ describe('system-check memory guard diagnostics', () => {
     })
     expect(results.find(result => result.label === 'Memory pressure guard'))
       .toMatchObject({ ok: true })
+  })
+
+  test('reports the legacy message-count override when the setting is unset or off', () => {
+    for (const maxMessagesCompactionThreshold of [undefined, 'off']) {
+      const results = buildMemoryGuardChecks({
+        autoCompactEnabled: true,
+        maxMessagesCompactionThreshold,
+        env: { OPENCLAUDE_MAX_ACTIVE_MESSAGES: '500' },
+      })
+
+      expect(results).toContainEqual({
+        ok: true,
+        label: 'Auto-compact guard',
+        detail: `Enabled; message-count threshold 500; hard cap ${DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP}.`,
+      })
+    }
+  })
+
+  test('reports an explicit message-count setting ahead of the legacy override', () => {
+    const results = buildMemoryGuardChecks({
+      autoCompactEnabled: true,
+      maxMessagesCompactionThreshold: '100',
+      env: { OPENCLAUDE_MAX_ACTIVE_MESSAGES: '500' },
+    })
+
+    expect(results).toContainEqual({
+      ok: true,
+      label: 'Auto-compact guard',
+      detail: `Enabled; message-count threshold 100; hard cap ${DEFAULT_MAX_ACTIVE_MESSAGES_HARD_CAP}.`,
+    })
   })
 
   test('falls back to the default hard cap when the override is malformed', () => {
@@ -334,7 +987,35 @@ describe('system-check memory guard diagnostics', () => {
       ok: false,
       label: 'Auto-compact guard',
       detail:
-        'settings disabled; DISABLE_COMPACT is set; DISABLE_AUTO_COMPACT is set',
+        'settings disabled; DISABLE_COMPACT is set; DISABLE_AUTO_COMPACT is set; message-count threshold 500 remains active.',
+    })
+  })
+
+  test('reports an explicit message-count guard when token auto-compact is disabled', () => {
+    const results = buildMemoryGuardChecks({
+      autoCompactEnabled: true,
+      maxMessagesCompactionThreshold: '100',
+      env: { DISABLE_AUTO_COMPACT: '1' },
+    })
+
+    expect(results[0]).toEqual({
+      ok: false,
+      label: 'Auto-compact guard',
+      detail: 'DISABLE_AUTO_COMPACT is set; message-count threshold 100 remains active.',
+    })
+  })
+
+  test('does not report the unset default as active when auto-compact is disabled', () => {
+    const results = buildMemoryGuardChecks({
+      autoCompactEnabled: true,
+      maxMessagesCompactionThreshold: undefined,
+      env: { DISABLE_AUTO_COMPACT: '1' },
+    })
+
+    expect(results[0]).toEqual({
+      ok: false,
+      label: 'Auto-compact guard',
+      detail: 'DISABLE_AUTO_COMPACT is set',
     })
   })
 
@@ -367,14 +1048,14 @@ describe('checkNodeVersion', () => {
   test('reads the Node.js version from the node executable output', () => {
     const probe = readNodeExecutableVersion(() => ({
       status: 0,
-      stdout: 'v22.0.0\n',
+      stdout: 'v24.22.1\n',
       stderr: '',
       error: undefined,
     }))
 
     expect(probe).toEqual({
       ok: true,
-      version: 'v22.0.0',
+      version: 'v24.22.1',
     })
   })
 
@@ -383,7 +1064,7 @@ describe('checkNodeVersion', () => {
       ok: false,
       label: 'Node.js version',
       detail:
-        'Detected 20.11.1. OpenClaude requires Node.js >=22.0.0. Install Node 22 LTS or newer, then reinstall/re-run OpenClaude.',
+        'Detected 20.11.1. OpenClaude requires Node.js >=24.22.1. Install Node 24.22.1 or newer, then reinstall/re-run OpenClaude.',
     })
   })
 
@@ -399,7 +1080,7 @@ describe('checkNodeVersion', () => {
       ok: false,
       label: 'Node.js version',
       detail:
-        'Unable to run `node --version`: spawn node ENOENT. OpenClaude requires Node.js >=22.0.0 on PATH.',
+        'Unable to run `node --version`: spawn node ENOENT. OpenClaude requires Node.js >=24.22.1 on PATH.',
     })
   })
 
@@ -408,17 +1089,36 @@ describe('checkNodeVersion', () => {
       ok: false,
       label: 'Node.js version',
       detail:
-        'Detected 20.11.1. OpenClaude requires Node.js >=22.0.0. Install Node 22 LTS or newer, then reinstall/re-run OpenClaude.',
+        'Detected 20.11.1. OpenClaude requires Node.js >=24.22.1. Install Node 24.22.1 or newer, then reinstall/re-run OpenClaude.',
     })
   })
 
   test('passes supported Node.js versions', () => {
-    expect(checkNodeVersion('22.0.0')).toEqual({
+    expect(checkNodeVersion('24.22.1')).toEqual({
       ok: true,
       label: 'Node.js version',
-      detail: '22.0.0',
+      detail: '24.22.1',
     })
   })
+
+  test('rejects the patch immediately below the Node.js minimum', () => {
+    expect(checkNodeVersion({ ok: true, version: 'v24.22.0' })).toEqual({
+      ok: false,
+      label: 'Node.js version',
+      detail:
+        'Detected 24.22.0. OpenClaude requires Node.js >=24.22.1. Install Node 24.22.1 or newer, then reinstall/re-run OpenClaude.',
+    })
+  })
+
+  test.each(['v24.22.1', 'v26.12.1'])(
+    'passes the supported probed version %s', version => {
+      expect(checkNodeVersion({ ok: true, version })).toEqual({
+        ok: true,
+        label: 'Node.js version',
+        detail: version.slice(1),
+      })
+    },
+  )
 })
 
 describe('sandbox runtime diagnostics', () => {

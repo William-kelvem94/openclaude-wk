@@ -1,15 +1,15 @@
-import { beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { resetStateForTests } from '../cost-tracker.js'
 import { getUnreportedSessionUsage } from '../utils/tokens.js'
+import { createCompactBoundaryMessage } from '../utils/messages/systemFactories.js'
 import {
   buildStatusLineCommandInput,
+  getLastAssistantMessageId,
+  resolveStatusLineUpdateAction,
   resolveStatusLineTokenTotals,
+  shouldStatusLineIntervalRefresh,
 } from './StatusLine.js'
 import type { AssistantMessage, Message } from '../types/message.js'
-
-;(globalThis as unknown as { MACRO: { VERSION: string } }).MACRO = {
-  VERSION: 'test-version',
-}
 
 const assistantMessage = (
   content: string,
@@ -47,6 +47,23 @@ const userMessage = (content: string): Message =>
     },
   }) as Message
 
+describe('getLastAssistantMessageId', () => {
+  it('invalidates the status line at compaction before a new response arrives', () => {
+    const archived = assistantMessage('Archived response.')
+    const boundary = createCompactBoundaryMessage('manual', 90000)
+    const summary = userMessage('Compacted summary.')
+
+    expect(getLastAssistantMessageId([archived])).toBe(archived.uuid)
+    expect(getLastAssistantMessageId([archived, boundary, summary])).toBeNull()
+
+    const reply: AssistantMessage = {
+      ...assistantMessage('Fresh response.'),
+      uuid: '00000000-0000-0000-0000-000000000003',
+    }
+    expect(getLastAssistantMessageId([archived, boundary, summary, reply])).toBe(reply.uuid)
+  })
+})
+
 describe('resolveStatusLineTokenTotals', () => {
   it('keeps reported usage totals unchanged', () => {
     expect(resolveStatusLineTokenTotals(1200, 300, null)).toEqual({
@@ -70,9 +87,65 @@ describe('resolveStatusLineTokenTotals', () => {
   })
 })
 
+describe('resolveStatusLineUpdateAction', () => {
+  it('cancels pending work and records a refresh when hidden', () => {
+    expect(resolveStatusLineUpdateAction({ active: false, hasRun: true, needsRefresh: false, stateChanged: false, commandChanged: false, hasPendingUpdate: true })).toEqual({ action: 'cancel', needsRefresh: true })
+  })
+
+  it('runs once when first activated with pending changes', () => {
+    expect(resolveStatusLineUpdateAction({ active: true, hasRun: false, needsRefresh: true, stateChanged: true, commandChanged: false, hasPendingUpdate: false })).toEqual({ action: 'run' })
+  })
+
+  it('runs immediately when reactivated after hidden changes', () => {
+    expect(resolveStatusLineUpdateAction({ active: true, hasRun: true, needsRefresh: true, stateChanged: false, commandChanged: false, hasPendingUpdate: false })).toEqual({ action: 'run' })
+  })
+
+  it('debounces ordinary visible state changes', () => {
+    expect(resolveStatusLineUpdateAction({ active: true, hasRun: true, needsRefresh: false, stateChanged: true, commandChanged: false, hasPendingUpdate: false })).toEqual({ action: 'schedule' })
+  })
+
+  it('does nothing when active and nothing changed', () => {
+    expect(resolveStatusLineUpdateAction({ active: true, hasRun: true, needsRefresh: false, stateChanged: false, commandChanged: false, hasPendingUpdate: false })).toEqual({ action: 'none' })
+  })
+
+  it('runs immediately when the statusline command changes', () => {
+    expect(resolveStatusLineUpdateAction({ active: true, hasRun: true, needsRefresh: false, stateChanged: false, commandChanged: true, hasPendingUpdate: false })).toEqual({ action: 'run' })
+  })
+})
+
+describe('shouldStatusLineIntervalRefresh', () => {
+  it('schedules a tick while visible and idle', () => {
+    expect(shouldStatusLineIntervalRefresh({ active: true, hasPendingUpdate: false })).toBe(true)
+  })
+
+  it('skips while a run is in flight or a debounce is pending', () => {
+    expect(shouldStatusLineIntervalRefresh({ active: true, hasPendingUpdate: true })).toBe(false)
+  })
+
+  it('never ticks while the status line row is hidden', () => {
+    expect(shouldStatusLineIntervalRefresh({ active: false, hasPendingUpdate: false })).toBe(false)
+    expect(shouldStatusLineIntervalRefresh({ active: false, hasPendingUpdate: true })).toBe(false)
+  })
+})
+
 describe('buildStatusLineCommandInput', () => {
+  const macroGlobal = globalThis as typeof globalThis & {
+    MACRO?: { VERSION: string }
+  }
+  let originalMacro: PropertyDescriptor | undefined
+
   beforeEach(() => {
     resetStateForTests()
+    originalMacro = Object.getOwnPropertyDescriptor(macroGlobal, 'MACRO')
+    macroGlobal.MACRO = { VERSION: 'test-version' }
+  })
+
+  afterEach(() => {
+    if (originalMacro) {
+      Object.defineProperty(macroGlobal, 'MACRO', originalMacro)
+    } else {
+      delete macroGlobal.MACRO
+    }
   })
 
   it('emits estimated cumulative totals for unreported provider usage', () => {

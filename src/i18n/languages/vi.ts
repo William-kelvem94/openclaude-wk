@@ -68,6 +68,8 @@ export const vi = {
   'commands.request-size.description':
     'Hiện tải ngữ cảnh ước tính và các thành phần chính',
   'commands.resume.description': 'Tiếp tục cuộc hội thoại trước',
+  'commands.sessions.description':
+    'Liệt kê các cuộc hội thoại đã lưu để tiếp tục hoặc xóa',
   'commands.review.description': 'Đánh giá pull request',
   'commands.rewind.description':
     'Khôi phục mã và/hoặc cuộc hội thoại về điểm trước',
@@ -85,7 +87,7 @@ export const vi = {
   'commands.terminal-setup.description':
     'Cài đặt phím tắt Shift+Enter để xuống dòng',
   'commands.theme.description': 'Đổi giao diện',
-  'commands.usage.description': 'Hiện giới hạn sử dụng gói',
+  'commands.usage.description': 'Hiện lượng token đã dùng trên máy này và giới hạn sử dụng gói',
   'commands.vim.description': 'Chuyển đổi giữa chế độ Vim và Normal',
   'commands.wiki.description':
     'Khởi tạo và kiểm tra wiki dự án OpenClaude',

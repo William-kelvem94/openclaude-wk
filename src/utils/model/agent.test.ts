@@ -1,10 +1,24 @@
-import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { afterAll, describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
 import {
   acquireSharedMutationLock,
   releaseSharedMutationLock,
 } from '../../test/sharedMutationLock.js'
 
-const originalSubagentModel = process.env.CLAUDE_CODE_SUBAGENT_MODEL
+const providerSpecifier = './providers.js'
+const realProvidersForCleanup = {
+  ...await import(
+    `${providerSpecifier}?real=${Date.now()}-${Math.random()}`
+  ),
+}
+
+afterAll(() => {
+  mock.restore()
+  mock.module(providerSpecifier, () => realProvidersForCleanup)
+})
+
+const actualProviders = realProvidersForCleanup
+
+const originalSubagentModel = process.env.OPENCLAUDE_SUBAGENT_MODEL
 const originalOpenAIModel = process.env.OPENAI_MODEL
 const originalDefaultModelEnv = {
   ANTHROPIC_DEFAULT_OPUS_MODEL: process.env.ANTHROPIC_DEFAULT_OPUS_MODEL,
@@ -32,11 +46,13 @@ type MockProvider =
   | 'minimax'
   | 'codex'
 
+/** Override provider identity for resolver tests while preserving other provider exports. */
 function mockProvider(
   provider: MockProvider,
   isFirstPartyAnthropicBaseUrl = false,
 ): void {
   mock.module('./providers.js', () => ({
+    ...actualProviders,
     getAPIProvider: () => provider,
     getAPIProviderForStatsig: () => provider,
     isFirstPartyAnthropicBaseUrl: () => isFirstPartyAnthropicBaseUrl,
@@ -75,7 +91,7 @@ async function importAgentModule(): Promise<typeof import('./agent.js')> {
 describe('getAgentModel provider-aware fallback', () => {
   beforeEach(async () => {
     await acquireSharedMutationLock('utils/model/agent.test.ts')
-    delete process.env.CLAUDE_CODE_SUBAGENT_MODEL
+    delete process.env.OPENCLAUDE_SUBAGENT_MODEL
     delete process.env.OPENAI_MODEL
     for (const key of Object.keys(originalDefaultModelEnv)) {
       delete process.env[key]
@@ -90,9 +106,9 @@ describe('getAgentModel provider-aware fallback', () => {
       mock.restore()
       setAvailableModelsForTest()
       if (originalSubagentModel === undefined) {
-        delete process.env.CLAUDE_CODE_SUBAGENT_MODEL
+        delete process.env.OPENCLAUDE_SUBAGENT_MODEL
       } else {
-        process.env.CLAUDE_CODE_SUBAGENT_MODEL = originalSubagentModel
+        process.env.OPENCLAUDE_SUBAGENT_MODEL = originalSubagentModel
       }
       if (originalOpenAIModel === undefined) {
         delete process.env.OPENAI_MODEL
@@ -344,9 +360,9 @@ describe('getAgentModel provider-aware fallback', () => {
       expect(result).toBe('gpt-4o-mini')
     })
 
-    test('CLAUDE_CODE_SUBAGENT_MODEL overrides tool-specified custom model', async () => {
+    test('OPENCLAUDE_SUBAGENT_MODEL overrides tool-specified custom model', async () => {
       mockProvider('openai')
-      process.env.CLAUDE_CODE_SUBAGENT_MODEL =
+      process.env.OPENCLAUDE_SUBAGENT_MODEL =
         'deepseek/deepseek-v4-flash:nitro'
 
       const { getAgentModel } = await importAgentModule()
@@ -563,7 +579,7 @@ describe('getAgentModelOptions', () => {
         'deepseek-chat': { base_url: 'https://api.deepseek.com/v1', api_key: 'sk-ds' },
         'gpt-4o': { base_url: 'https://api.openai.com/v1', api_key: 'sk-oai' },
       },
-    } as any)
+    })
 
     expect(options.length).toBe(6)
     expect(options[4]?.value).toBe('deepseek-chat')
@@ -579,7 +595,7 @@ describe('getAgentModelOptions', () => {
         'sonnet': { base_url: 'https://api.custom.com/v1', api_key: 'sk-123' },
         'deepseek-chat': { base_url: 'https://api.deepseek.com/v1', api_key: 'sk-ds' },
       },
-    } as any)
+    })
 
     expect(options.length).toBe(5)
     // 'sonnet' should not be duplicated
@@ -596,7 +612,7 @@ describe('getAgentModelOptions', () => {
           api_key: 'sk-secret-test-key',
         },
       },
-    } as any)
+    })
 
     const displayText = options
       .map(option => `${option.label} ${option.description}`)

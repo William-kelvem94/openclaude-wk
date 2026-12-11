@@ -30,7 +30,11 @@ import {
   isNonCustomOpusModel,
 } from 'src/utils/model/model.js'
 import { getModelStrings } from 'src/utils/model/modelStrings.js'
-import { getAPIProvider } from 'src/utils/model/providers.js'
+import { matchesModelIdAtBoundary } from 'src/utils/model/modelIdMatch.js'
+import {
+  getAPIProvider,
+  isFirstPartyAnthropicProvider,
+} from 'src/utils/model/providers.js'
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import {
   API_PDF_MAX_PAGES,
@@ -39,6 +43,7 @@ import {
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { formatFileSize } from '../../utils/format.js'
 import { ImageResizeError } from '../../utils/imageResizer.js'
+import { RequestImageDimensionsError } from '../../utils/requestImageValidation.js'
 import { ImageSizeError } from '../../utils/imageValidation.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -145,6 +150,18 @@ function mapOpenAICompatibilityFailureToAssistantMessage(options: {
     case 'tool_call_incompatible':
       return createAssistantAPIErrorMessage({
         content: `The selected provider/model rejected tool-calling payloads. Try ${switchCmd} to pick a tool-capable model or continue without tools.`,
+        error: 'invalid_request',
+      })
+
+    case 'tool_stream_unsupported':
+      return createAssistantAPIErrorMessage({
+        content: `The selected provider rejected the \`tool_stream\` parameter. Tool calls cannot be streamed on this provider. If this persists, switch models via ${switchCmd}.`,
+        error: 'invalid_request',
+      })
+
+    case 'stream_options_unsupported':
+      return createAssistantAPIErrorMessage({
+        content: 'The selected provider rejected the `stream_options` parameter and could not complete the compatibility fallback without usage reporting. Verify that the endpoint accepts ordinary streaming chat-completions requests.',
         error: 'invalid_request',
       })
 
@@ -373,7 +390,7 @@ export const CCR_AUTH_ERROR_MESSAGE =
   'Authentication error · This may be a temporary network issue, please try again'
 export const REPEATED_529_ERROR_MESSAGE = 'Repeated 529 Overloaded errors'
 export function getCustomOffSwitchMessage(): string {
-  return getAPIProvider() === 'firstParty'
+  return isFirstPartyAnthropicProvider()
     ? 'Opus is experiencing high load, please use /model to switch to Sonnet'
     : 'The API is experiencing high load, please try again shortly or use /model to switch models'
 }
@@ -551,7 +568,7 @@ export function getOauthOrgNotAllowedErrorMessage(): string {
  * not via /login. Transient auth errors should suggest retrying, not logging in.
  */
 function isCCRMode(): boolean {
-  return isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  return isEnvTruthy(process.env.OPENCLAUDE_REMOTE)
 }
 
 // Temp helper to log tool_use/tool_result mismatch errors
@@ -783,7 +800,9 @@ export function getAssistantMessageFromError(
   // but a generic message for SDK users (non-interactive mode)
   if (error instanceof ImageSizeError || error instanceof ImageResizeError) {
     return createAssistantAPIErrorMessage({
-      content: getImageTooLargeErrorMessage(),
+      content: error instanceof RequestImageDimensionsError
+        ? error.message
+        : getImageTooLargeErrorMessage(),
     })
   }
 
@@ -1200,7 +1219,7 @@ export function getAssistantMessageFromError(
   if (
     error instanceof Error &&
     error.message.toLowerCase().includes('x-api-key') &&
-    getAPIProvider() === 'firstParty'
+    isFirstPartyAnthropicProvider()
   ) {
     // In CCR mode, auth is via JWTs - this is likely a transient network issue
     if (isCCRMode()) {
@@ -1266,14 +1285,16 @@ export function getAssistantMessageFromError(
       error: 'authentication_failed',
       content: getIsNonInteractiveSession()
         ? `Failed to authenticate. ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
-        : `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`,
+        : isFirstPartyAnthropicProvider()
+          ? `Please run /login · ${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your API key configuration.`
+          : `${API_ERROR_MESSAGE_PREFIX}: Authentication failed (status ${error.status}). Check your provider credential configuration.`,
     })
   }
 
   // Bedrock errors like "403 You don't have access to the model with the specified model ID."
   // don't contain the actual model ID
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {
@@ -1351,13 +1372,49 @@ export function getAssistantMessageFromError(
  * Returns a model name suggestion, or undefined if no suggestion is applicable.
  */
 function get3PModelFallbackSuggestion(model: string): string | undefined {
-  if (getAPIProvider() === 'firstParty') {
+  if (isFirstPartyAnthropicProvider()) {
     return undefined
   }
   // @[MODEL LAUNCH]: Add a fallback suggestion chain for the new model → previous version for 3P
   const m = model.toLowerCase()
   // Mirror the validation-time fallback chain in validateModel.ts so the error
   // path suggests the previous Opus for the recent models too.
+  if (
+    matchesModelIdAtBoundary(m, 'claude-fable-5-2') ||
+    matchesModelIdAtBoundary(m, 'claude_fable_5_2')
+  ) {
+    return getModelStrings().opus55
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5_5')
+  ) {
+    return getModelStrings().opus5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-opus-5') ||
+    matchesModelIdAtBoundary(m, 'claude_opus_5')
+  ) {
+    return getModelStrings().opus48
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5_5')
+  ) {
+    return getModelStrings().sonnet5
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-sonnet-5') ||
+    matchesModelIdAtBoundary(m, 'claude_sonnet_5')
+  ) {
+    return getModelStrings().sonnet46
+  }
+  if (
+    matchesModelIdAtBoundary(m, 'claude-haiku-5-5') ||
+    matchesModelIdAtBoundary(m, 'claude_haiku_5_5')
+  ) {
+    return getModelStrings().haiku45
+  }
   if (m.includes('opus-4-8') || m.includes('opus_4_8')) {
     return getModelStrings().opus47
   }
@@ -1560,7 +1617,7 @@ export function classifyAPIError(error: unknown): string {
 
   // Bedrock-specific errors
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) &&
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) &&
     error instanceof Error &&
     error.message.toLowerCase().includes('model id')
   ) {
@@ -1595,7 +1652,10 @@ export function categorizeRetryableAPIError(
   ) {
     return 'rate_limit'
   }
-  if (error.status === 429) {
+  if (
+    error.status === 429 ||
+    (error.status === 403 && extractOpenAICategoryMarker(error.message ?? '') === 'rate_limited')
+  ) {
     return 'rate_limit'
   }
   if (error.status === 401 || error.status === 403) {
@@ -1618,7 +1678,7 @@ export function getErrorMessageIfRefusal(
   logEvent('tengu_refusal_api_response', {})
 
   const usagePolicyUrl =
-    getAPIProvider() === 'firstParty'
+    isFirstPartyAnthropicProvider()
       ? 'https://www.anthropic.com/legal/aup'
       : "your provider's acceptable use policy"
 

@@ -26,7 +26,11 @@
 import { getOauthConfig } from '../constants/oauth.js'
 import { createCombinedAbortSignal } from './combinedAbortSignal.js'
 import { isEnvTruthy } from './envUtils.js'
-import { type APIProvider, getAPIProvider } from './model/providers.js'
+import {
+  type APIProvider,
+  getAPIProvider,
+  isFirstPartyAnthropicBaseUrl,
+} from './model/providers.js'
 
 let fired = false
 
@@ -37,15 +41,16 @@ export function preconnectAnthropicApi(
   fired = true
 
   // Third-party providers should not warm a connection to Anthropic.
-  if (apiProvider !== 'firstParty') {
+  if (apiProvider !== 'firstParty' || !isFirstPartyAnthropicBaseUrl()) {
     return
   }
 
   // Skip if using a cloud provider — different endpoint + auth
   if (
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_BEDROCK) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_VERTEX) ||
-    isEnvTruthy(process.env.CLAUDE_CODE_USE_FOUNDRY)
+    isEnvTruthy(process.env.OPENCLAUDE_USE_BEDROCK) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_VERTEX) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_GEMINI_VERTEX) ||
+    isEnvTruthy(process.env.OPENCLAUDE_USE_FOUNDRY)
   ) {
     return
   }
@@ -56,8 +61,8 @@ export function preconnectAnthropicApi(
     process.env.HTTP_PROXY ||
     process.env.http_proxy ||
     process.env.ANTHROPIC_UNIX_SOCKET ||
-    process.env.CLAUDE_CODE_CLIENT_CERT ||
-    process.env.CLAUDE_CODE_CLIENT_KEY
+    process.env.OPENCLAUDE_CLIENT_CERT ||
+    process.env.OPENCLAUDE_CLIENT_KEY
   ) {
     return
   }

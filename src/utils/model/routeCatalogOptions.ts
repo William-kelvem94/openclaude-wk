@@ -1,16 +1,14 @@
 import type { ModelCatalogEntry } from '../../integrations/descriptors.js'
 import type { ModelOption } from './modelOptions.js'
+import { isCurrentMiniMaxModelOption } from './minimaxCatalog.js'
 
 function toDescription(
   entry: ModelCatalogEntry,
   routeLabel: string,
-  routeDefaultModel?: string,
+  isRouteDefault: boolean,
 ): string {
   const parts: string[] = []
-  const isRecommended =
-    entry.default ||
-    (routeDefaultModel !== undefined &&
-      entry.apiName.trim().toLowerCase() === routeDefaultModel.trim().toLowerCase())
+  const isRecommended = entry.default || isRouteDefault
 
   if (isRecommended) {
     parts.push('Recommended')
@@ -48,19 +46,38 @@ export function buildRouteCatalogModelOptions(
   routeLabel: string,
   entries: ModelCatalogEntry[],
   routeDefaultModel?: string,
+  routeId?: string,
 ): ModelOption[] {
+  // Preserve raw catalog metadata for explicit legacy IDs, but do not offer
+  // retired MiniMax text models as ordinary suggestions (including discovery).
+  entries = entries.filter(entry => isCurrentMiniMaxModelOption(entry.apiName, routeId))
   const seen = new Set<string>()
   const options: ModelOption[] = []
+  const apiNameCounts = new Map<string, number>()
+  const normalizedRouteDefault = routeDefaultModel?.trim().toLowerCase()
+  const routeDefaultMatchesEntryId = normalizedRouteDefault !== undefined &&
+    entries.some(entry => entry.id.trim().toLowerCase() === normalizedRouteDefault)
+  for (const entry of entries) {
+    const key = entry.apiName.trim().toLowerCase()
+    apiNameCounts.set(key, (apiNameCounts.get(key) ?? 0) + 1)
+  }
 
   for (const entry of entries) {
-    const value = entry.apiName.trim()
+    const apiName = entry.apiName.trim()
+    const value = (apiNameCounts.get(apiName.toLowerCase()) ?? 0) > 1
+      ? entry.id.trim()
+      : apiName
     if (!value || seen.has(value.toLowerCase())) {
       continue
     }
 
     seen.add(value.toLowerCase())
     const label = entry.label?.trim() || value
-    const description = toDescription(entry, routeLabel, routeDefaultModel)
+    const isRouteDefault = normalizedRouteDefault !== undefined &&
+      (routeDefaultMatchesEntryId
+        ? entry.id.trim().toLowerCase() === normalizedRouteDefault
+        : apiName.toLowerCase() === normalizedRouteDefault)
+    const description = toDescription(entry, routeLabel, isRouteDefault)
 
     options.push({
       value,

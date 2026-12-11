@@ -13,6 +13,10 @@ import {
 function makeUnwritablePlanPath(): string {
   return join(tmpdir(), `oc-exitplan-missing-${Date.now()}-${Math.random()}`, 'plan.md')
 }
+
+function planPathForAgent(basePath: string, agentId?: string): string {
+  return agentId ? basePath.replace(/\.md$/, `-agent-${agentId}.md`) : basePath
+}
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import {
   setDynamicTeamContext,
@@ -23,20 +27,24 @@ type ExitPlanModeModule = typeof import('./ExitPlanModeV2Tool.js')
 type ExitPlanModeTool = ExitPlanModeModule['ExitPlanModeV2Tool']
 
 let ExitPlanModeV2Tool: ExitPlanModeTool | undefined
-let actualPlans: any
-let actualTeammateMailbox: any
+let actualPlans: typeof import("../../utils/plans.js")
+let actualTeammateMailbox: typeof import("../../utils/teammateMailbox.js")
 
 beforeAll(async () => {
   await acquireSharedMutationLock(
     'tools/ExitPlanModeTool/ExitPlanModeV2Tool.test.ts',
   )
 
-  actualPlans = await import('../../utils/plans.ts')
-  actualTeammateMailbox = await import('../../utils/teammateMailbox.ts')
+  const nonce = `${Date.now()}-${Math.random()}`
+  actualPlans = { ...await import(`../../utils/plans.js?real=${nonce}`) }
+  actualTeammateMailbox = {
+    ...await import(`../../utils/teammateMailbox.js?real=${nonce}`),
+  }
 
   mock.module('../../utils/plans.js', () => ({
     ...actualPlans,
-    getPlanFilePath: () => '/tmp/test-plan.md',
+    getPlanFilePath: (agentId?: string) =>
+      planPathForAgent('/tmp/test-plan.md', agentId),
     getPlan: () => 'plan content',
     persistFileSnapshotIfRemote: () => Promise.resolve(),
   }))
@@ -59,25 +67,13 @@ afterAll(async () => {
   }
 })
 
-function makeCtx() {
-  const toolPermissionContext = getEmptyToolPermissionContext()
-  return {
-    abortController: new AbortController(),
-    agentId: undefined,
-    options: { isNonInteractiveSession: false, tools: [] },
-    getAppState: () => ({ toolPermissionContext } as never),
-    setAppState: () => undefined,
-    setToolJSX: undefined,
-    toolUseId: 'test-exit-plan-mode',
-    addNotification: undefined,
-  } as never
-}
-
 test('surfaces write error when plan file write fails and asserts no side effects (standard)', async () => {
   const persistFileSnapshotIfRemoteMock = mock(() => Promise.resolve())
+  const unwritablePlanPath = makeUnwritablePlanPath()
   mock.module('../../utils/plans.js', () => ({
     ...actualPlans,
-    getPlanFilePath: () => makeUnwritablePlanPath(),
+    getPlanFilePath: (agentId?: string) =>
+      planPathForAgent(unwritablePlanPath, agentId),
     getPlan: () => 'plan content',
     persistFileSnapshotIfRemote: persistFileSnapshotIfRemoteMock,
   }))
@@ -126,9 +122,11 @@ test('surfaces write error when plan file write fails and asserts no side effect
 
 test('surfaces write error when plan file write fails and asserts no teammate approval side effects', async () => {
   const persistFileSnapshotIfRemoteMock = mock(() => Promise.resolve())
+  const unwritablePlanPath = makeUnwritablePlanPath()
   mock.module('../../utils/plans.js', () => ({
     ...actualPlans,
-    getPlanFilePath: () => makeUnwritablePlanPath(),
+    getPlanFilePath: (agentId?: string) =>
+      planPathForAgent(unwritablePlanPath, agentId),
     getPlan: () => 'plan content',
     persistFileSnapshotIfRemote: persistFileSnapshotIfRemoteMock,
   }))

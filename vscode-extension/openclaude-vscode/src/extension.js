@@ -16,8 +16,8 @@ const { ChatController, OpenClaudeChatViewProvider, OpenClaudeChatPanelManager }
 const { SessionManager } = require('./chat/sessionManager');
 const { DiffContentProvider, SCHEME: DIFF_SCHEME } = require('./chat/diffController');
 
-const OPENCLAUDE_REPO_URL = 'https://github.com/Gitlawb/openclaude';
-const OPENCLAUDE_SETUP_URL = 'https://github.com/Gitlawb/openclaude/blob/main/README.md#quick-start';
+const OPENCLAUDE_REPO_URL = 'https://github.com/Twigpine/openclaude';
+const OPENCLAUDE_SETUP_URL = 'https://github.com/Twigpine/openclaude/blob/main/README.md#quick-start';
 const PROFILE_FILE_NAME = '.openclaude-profile.json';
 const SECRET_AZURE_API_KEY = 'openclaude.azure.apiKey';
 
@@ -122,7 +122,7 @@ async function buildLaunchAzureEnv(configured) {
     return env;
   }
 
-  env.CLAUDE_CODE_USE_OPENAI = '1';
+  env.OPENCLAUDE_USE_OPENAI = '1';
   env.OPENAI_BASE_URL = endpoint;
   env.OPENAI_API_KEY = apiKey;
   env.OPENAI_MODEL = deployment;
@@ -461,7 +461,7 @@ async function launchOpenClaude(options = {}) {
 
   if (!installed) {
     const action = await vscode.window.showErrorMessage(
-      `OpenClaude command not found: ${executable}. Install it with: npm install -g @gitlawb/openclaude@latest`,
+      `OpenClaude command not found: ${executable}. Install it with: npm install -g @twigpine/openclaude@latest`,
       'Open Setup Guide',
       'Open Repository',
     );
@@ -476,8 +476,8 @@ async function launchOpenClaude(options = {}) {
   }
 
   const env = await buildLaunchAzureEnv(configured);
-  if (shimEnabled && !env.CLAUDE_CODE_USE_OPENAI) {
-    env.CLAUDE_CODE_USE_OPENAI = '1';
+  if (shimEnabled && !env.OPENCLAUDE_USE_OPENAI) {
+    env.OPENCLAUDE_USE_OPENAI = '1';
   }
 
   const terminalOptions = {
@@ -1311,8 +1311,7 @@ function activate(context) {
 
   // ── New chat commands ──
   const newChatCommand = vscode.commands.registerCommand('openclaude.newChat', () => {
-    chatController.stopSession();
-    chatController.broadcast({ type: 'session_cleared' });
+    chatController.resetForNewSession();
   });
 
   const openChatCommand = vscode.commands.registerCommand('openclaude.openChat', () => {

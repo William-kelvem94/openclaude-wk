@@ -167,6 +167,13 @@ export type WorktreeSession = {
   creationDurationMs?: number
   /** True if git sparse-checkout was applied via settings.worktree.sparsePaths. */
   usedSparsePaths?: boolean
+  /**
+   * True when entering this worktree also moved the session's projectRoot
+   * (--worktree startup). Recorded at entry because both mutable roots can
+   * change before exit (a mid-session /cd moves originalCwd), so exit must
+   * not re-derive ownership by comparing them.
+   */
+  projectRootIsWorktree?: boolean
 }
 
 let currentWorktreeSession: WorktreeSession | null = null
@@ -1062,14 +1069,16 @@ export async function createAgentWorktree(
 }> {
   validateWorktreeSlug(slug)
 
-  // Resolve the parent session's working directory once. Defaults to the
-  // ambient session cwd; callers (and tests) may pin it explicitly so both the
-  // canonical-root and parent-HEAD lookups below stay consistent.
   const sessionCwd = options?.cwd ?? getCwd()
 
-  // Try hook-based worktree creation first (allows user-configured VCS)
+  // Try hook-based worktree creation first (allows user-configured VCS).
+  // Forward sessionCwd so hooks operating from a multi-repo parent can target
+  // the selected child repository (#2052). Hook failure remains terminal here —
+  // AgentTool decides whether to fall back to a cwd override.
   if (hasWorktreeCreateHook()) {
-    const hookResult = await executeWorktreeCreateHook(slug)
+    const hookResult = await executeWorktreeCreateHook(slug, {
+      cwd: sessionCwd,
+    })
     logForDebugging(
       `Created hook-based agent worktree at: ${hookResult.worktreePath}`,
     )
@@ -1534,9 +1543,9 @@ export async function execIntoTmuxWorktree(args: string[]): Promise<{
   // Set env vars for the inner Claude to display tmux info in welcome message
   const tmuxEnv = {
     ...process.env,
-    CLAUDE_CODE_TMUX_SESSION: tmuxSessionName,
-    CLAUDE_CODE_TMUX_PREFIX: tmuxPrefix,
-    CLAUDE_CODE_TMUX_PREFIX_CONFLICTS: prefixConflicts ? '1' : '',
+    OPENCLAUDE_TMUX_SESSION: tmuxSessionName,
+    OPENCLAUDE_TMUX_PREFIX: tmuxPrefix,
+    OPENCLAUDE_TMUX_PREFIX_CONFLICTS: prefixConflicts ? '1' : '',
   }
 
   // Check if session already exists
